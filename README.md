@@ -6,19 +6,28 @@ This is useful for multi-monitor setups where Windows moves apps back to the lap
 
 ## Features
 
-- Saves visible top-level desktop window positions before sleep or hibernate.
-- Automatically restores windows after wake.
+- Simple dashboard with live protection status and layout metrics.
+- Normal launches open the dashboard while Windows startup remains quiet in the background.
+- Launching the app again brings the existing dashboard forward instead of silently exiting.
+- Captures visible top-level desktop window positions automatically while the desktop is stable and again before sleep or hibernate.
+- Starts restoring about 200 ms after wake and polls rapidly during the first three seconds.
 - Waits for saved monitors to reconnect before restoring the layout.
 - Handles delayed monitor reconnects, including DisplayLink-style setups.
-- Supports hidden background mode by default.
-- Optional system tray mode for manual save/restore and settings access.
+- Runs invisibly in the background with no system tray icon or notifications.
 - Stores layout and settings locally in the current user profile.
 - Uses the current user's Windows Startup Registry key for auto-start.
-- Logs sleep, wake, monitor detection, restore attempts, and errors.
+- Creates no activity log files.
+- Batches changed window positions into one coordinated update and temporarily suppresses DWM transitions.
+- Leaves already-correct and minimized windows untouched, preventing repeated desktop flicker.
+- One-file per-user installer with Windows Installed Apps and Start Menu uninstaller registration.
+- Keeps a guarded last-known-good snapshot while the desktop is stable, so hibernate cannot overwrite it with a collapsed single-screen layout.
+- Determines a window's monitor from its real screen rectangle, avoiding stale monitor-handle assignments.
 
 ## How It Works
 
-Window Layout Restorer runs quietly in the background. When Windows reports sleep or hibernate, the app captures the current layout of visible top-level application windows. After wake, it waits briefly, checks whether the saved monitors are available, and then restores matching windows to their saved positions.
+Window Layout Restorer runs invisibly in the background. It refreshes a guarded automatic snapshot while the desktop is stable and captures again when Windows reports sleep or hibernate. After wake, it begins checking displays after 200 ms and restores as soon as the saved topology is stable.
+
+Windows that need movement are committed together. Maximized windows remain maximized when they move, avoiding the visible restore-move-maximize sequence that causes flashing. If hardware takes longer than three seconds to reconnect, the app continues waiting silently and restores once when that hardware becomes available.
 
 Window matching uses process name and window title. Monitor matching prefers stable monitor identifiers where available, then falls back to display name and saved monitor index.
 
@@ -41,12 +50,22 @@ Saved files are written to:
 ```text
 %LOCALAPPDATA%\WindowLayoutRestorer\layout.json
 %LOCALAPPDATA%\WindowLayoutRestorer\settings.json
-%LOCALAPPDATA%\WindowLayoutRestorer\WindowLayoutRestorer.log
+%LOCALAPPDATA%\WindowLayoutRestorer\autosave-layout.json
 ```
+
+## Install and Uninstall
+
+Run `Window Layout Restorer Setup.exe` and select Install. The same EXE installs the application for the current user under:
+
+```text
+%LOCALAPPDATA%\Programs\WindowLayoutRestorer
+```
+
+No administrator access is required. The installer registers Window Layout Restorer in Windows Installed Apps and creates an Uninstall shortcut in the Start Menu. Both entries use the installed application itself as the uninstaller, so only one setup EXE is distributed.
 
 ## Default Behavior
 
-- Starts silently with Windows after the app is run once.
+- Starts silently in the background with Windows after installation.
 - Uses this per-user Startup Registry key:
 
 ```text
@@ -54,51 +73,18 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run
 ```
 
 - No main window appears at startup.
-- No tray icon is shown by default.
-- The app does not save a layout at startup.
-- It saves the layout only when Windows reports suspend/sleep/hibernate.
-- It queues restore automatically after wake when enabled in settings.
-
-## Settings
-
-Open settings from the tray menu when tray mode is enabled. Default settings are:
-
-| Setting | Default |
-|---|---:|
-| Start with Windows | Enabled |
-| Restore after wake | Enabled |
-| Show system tray icon | Disabled |
-| Wait after wake before restore | 8 seconds |
-| Restore retry attempts | 12 |
-| Seconds between retries | 5 seconds |
-| Show tray notifications | Disabled |
-
-If the tray icon is hidden, open settings from PowerShell:
-
-```powershell
-& "C:\Path\To\Window Layout Restorer.exe" --settings
-```
-
-To run temporarily with the tray icon visible:
-
-```powershell
-& "C:\Path\To\Window Layout Restorer.exe" --show-tray
-```
+- No tray icon or notification is created.
+- Automatic capture begins shortly after startup and refreshes while the display topology is stable.
+- Automatic restore begins 200 ms after resume, with 200 ms readiness checks during the first three seconds.
+- There are no manual capture, delay, retry, tray, notification, or log settings.
 
 ## Recommended Use
 
-1. Download or build `Window Layout Restorer.exe`.
-2. Place the EXE in a permanent folder, for example:
-
-```text
-C:\Tools\WindowLayoutRestorer\
-```
-
-3. Double-click the EXE once.
-4. Arrange your apps across your monitors.
-5. Let the app keep running in the background.
-6. When the computer sleeps or hibernates, the app saves the current layout.
-7. After wake, wait for monitors to reconnect; the app restores automatically.
+1. Download and run `Window Layout Restorer Setup.exe`.
+2. Select Install; the app starts in the background automatically.
+3. Arrange your apps across your monitors normally; capture is automatic.
+4. Let the app keep running invisibly in the background.
+5. After wake, the app restores during the wake/login interval as soon as the saved displays are ready.
 
 ## Build Requirements
 
@@ -156,7 +142,7 @@ WindowLayoutRestorer/
 
 ## Privacy
 
-The app stores layout, settings, and logs locally under `%LOCALAPPDATA%\WindowLayoutRestorer`. It does not include networking code and does not send layout data anywhere.
+The app stores only layout and internal settings data under `%LOCALAPPDATA%\WindowLayoutRestorer`. It creates no activity logs, includes no networking code, and sends no layout data anywhere.
 
 ## License
 

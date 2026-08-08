@@ -14,35 +14,56 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Window Layout Restorer")]
 [assembly: System.Reflection.AssemblyProduct("Window Layout Restorer")]
 [assembly: System.Reflection.AssemblyDescription("Restores desktop window layouts after sleep or monitor reconnects.")]
+[assembly: System.Reflection.AssemblyVersion("2.3.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.3.0.0")]
 
 namespace WindowLayoutRestorer
 {
     internal static class Program
     {
         private static Mutex singleInstanceMutex;
+        private static EventWaitHandle showWindowEvent;
 
         [STAThread]
         private static void Main(string[] args)
         {
             LaunchOptions launchOptions = LaunchOptions.Parse(args);
-            if (launchOptions.OpenSettingsOnly)
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            if (launchOptions.UninstallHelper)
             {
-                ShowSettingsDialog();
+                InstallerService.FinishUninstall(launchOptions.InstallDirectory, launchOptions.RemoveData, launchOptions.ParentProcessId);
+                return;
+            }
+
+            if (launchOptions.Uninstall)
+            {
+                InstallerService.UninstallInteractive();
+                return;
+            }
+
+            if (launchOptions.Install || (!launchOptions.BackgroundOnly && !launchOptions.Portable && !InstallerService.IsInstalledCopy()))
+            {
+                InstallerService.InstallInteractive();
                 return;
             }
 
             bool createdNew;
             singleInstanceMutex = new Mutex(true, "WindowLayoutRestorer.SingleInstance", out createdNew);
+            showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "WindowLayoutRestorer.ShowWindow");
             if (!createdNew)
             {
+                if (!launchOptions.BackgroundOnly)
+                {
+                    showWindowEvent.Set();
+                }
                 return;
             }
 
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
             try
             {
-                Application.Run(new TrayApplicationContext(launchOptions));
+                Application.Run(new BackgroundApplicationContext(launchOptions, showWindowEvent));
             }
             finally
             {
@@ -50,45 +71,51 @@ namespace WindowLayoutRestorer
             }
         }
 
-        private static void ShowSettingsDialog()
-        {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-
-            Logger logger = new Logger();
-            SettingsRepository settingsRepository = new SettingsRepository(logger);
-            AppSettings settings = settingsRepository.Load();
-
-            using (SettingsForm form = new SettingsForm(settings, AppPaths.AppDataDirectory, logger.LogPath))
-            {
-                if (form.ShowDialog() == DialogResult.OK)
-                {
-                    settingsRepository.Save(form.Settings);
-                    StartupManager.Apply(form.Settings, logger);
-                    logger.Info("Settings saved from command-line settings window.");
-                }
-            }
-        }
     }
 
     internal sealed class LaunchOptions
     {
-        public bool ForceTrayIcon { get; private set; }
-        public bool OpenSettingsOnly { get; private set; }
+        public bool BackgroundOnly { get; private set; }
+        public bool Install { get; private set; }
+        public bool Uninstall { get; private set; }
+        public bool UninstallHelper { get; private set; }
+        public bool Portable { get; private set; }
+        public bool RemoveData { get; private set; }
+        public string InstallDirectory { get; private set; }
+        public int ParentProcessId { get; private set; }
 
         public static LaunchOptions Parse(string[] args)
         {
             LaunchOptions options = new LaunchOptions();
-            foreach (string rawArg in args ?? new string[0])
+            string[] input = args ?? new string[0];
+            for (int i = 0; i < input.Length; i++)
             {
+                string rawArg = input[i];
                 string arg = (rawArg ?? "").Trim().ToLowerInvariant();
-                if (arg == "--show-tray" || arg == "/show-tray")
+                if (arg == "--background" || arg == "/background")
                 {
-                    options.ForceTrayIcon = true;
+                    options.BackgroundOnly = true;
                 }
-                else if (arg == "--settings" || arg == "/settings")
+                else if (arg == "--install" || arg == "/install")
                 {
-                    options.OpenSettingsOnly = true;
+                    options.Install = true;
+                }
+                else if (arg == "--uninstall" || arg == "/uninstall")
+                {
+                    options.Uninstall = true;
+                }
+                else if (arg == "--portable" || arg == "/portable")
+                {
+                    options.Portable = true;
+                }
+                else if (arg == "--uninstall-helper" && i + 3 < input.Length)
+                {
+                    options.UninstallHelper = true;
+                    options.InstallDirectory = input[++i];
+                    options.RemoveData = string.Equals(input[++i], "true", StringComparison.OrdinalIgnoreCase);
+                    int parentPid;
+                    int.TryParse(input[++i], out parentPid);
+                    options.ParentProcessId = parentPid;
                 }
             }
 
@@ -121,9 +148,32 @@ namespace WindowLayoutRestorer
             get { return Path.Combine(AppDataDirectory, "settings.json"); }
         }
 
+        public static string AutoLayoutPath
+        {
+            get { return Path.Combine(AppDataDirectory, "autosave-layout.json"); }
+        }
+
         public static string LogPath
         {
             get { return Path.Combine(AppDataDirectory, "WindowLayoutRestorer.log"); }
+        }
+    }
+
+    internal static class AppIcon
+    {
+        private static Icon icon;
+
+        public static Icon Current
+        {
+            get
+            {
+                if (icon == null)
+                {
+                    try { icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+                    catch { icon = SystemIcons.Application; }
+                }
+                return icon;
+            }
         }
     }
 
@@ -133,9 +183,9 @@ namespace WindowLayoutRestorer
         {
             StartWithWindows = true;
             RestoreAfterWake = true;
-            RestoreDelaySeconds = 8;
-            RestoreRetryAttempts = 12;
-            RestoreRetryIntervalSeconds = 5;
+            RestoreDelaySeconds = 0;
+            RestoreRetryAttempts = 1;
+            RestoreRetryIntervalSeconds = 1;
             ShowTrayIcon = false;
             ShowNotifications = false;
         }
@@ -164,29 +214,17 @@ namespace WindowLayoutRestorer
 
         public void Normalize()
         {
-            RestoreDelaySeconds = Clamp(RestoreDelaySeconds, 5, 30);
-            RestoreRetryAttempts = Clamp(RestoreRetryAttempts, 1, 12);
-            RestoreRetryIntervalSeconds = 5;
-            if (!ShowTrayIcon)
-            {
-                ShowNotifications = false;
-            }
+            // These legacy properties remain only so older settings files deserialize.
+            // Restore timing is automatic in v2.3 and the app never creates tray UI.
+            StartWithWindows = true;
+            RestoreAfterWake = true;
+            RestoreDelaySeconds = 0;
+            RestoreRetryAttempts = 1;
+            RestoreRetryIntervalSeconds = 1;
+            ShowTrayIcon = false;
+            ShowNotifications = false;
         }
 
-        private static int Clamp(int value, int min, int max)
-        {
-            if (value < min)
-            {
-                return min;
-            }
-
-            if (value > max)
-            {
-                return max;
-            }
-
-            return value;
-        }
     }
 
     internal sealed class SettingsRepository
@@ -232,68 +270,287 @@ namespace WindowLayoutRestorer
 
     internal sealed class Logger
     {
-        private readonly object syncRoot = new object();
-
         public string LogPath
         {
-            get { return AppPaths.LogPath; }
+            get { return ""; }
         }
 
         public Logger()
         {
-            TryRotate();
+            // v2.3 is intentionally silent. Remove files created by older versions.
+            TryDelete(AppPaths.LogPath);
+            TryDelete(Path.Combine(AppPaths.AppDataDirectory, "WindowLayoutRestorer.old.log"));
         }
 
         public void Info(string message)
         {
-            Write("INFO", message, null);
+            // No-op by design: background operation leaves no log trace.
         }
 
         public void Error(string message, Exception ex)
         {
-            Write("ERROR", message, ex);
+            // Runtime failures are contained so logging can never affect restoration.
         }
 
-        private void Write(string level, string message, Exception ex)
+        private static void TryDelete(string path)
         {
             try
             {
-                lock (syncRoot)
-                {
-                    string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [" + level + "] " + message;
-                    if (ex != null)
-                    {
-                        line += " " + ex.GetType().Name + ": " + ex.Message;
-                    }
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch
+            {
+                // Cleanup is best effort only.
+            }
+        }
+    }
 
-                    File.AppendAllText(LogPath, line + Environment.NewLine);
+    internal static class InstallerService
+    {
+        public const string Version = "2.3.0";
+        private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\WindowLayoutRestorer";
+        private const string StartupKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string StartupValueName = "Window Layout Restorer";
+
+        public static string InstallDirectory
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "WindowLayoutRestorer"); }
+        }
+
+        public static string InstalledExecutablePath
+        {
+            get { return Path.Combine(InstallDirectory, "Window Layout Restorer.exe"); }
+        }
+
+        private static string StartMenuDirectory
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Window Layout Restorer"); }
+        }
+
+        public static bool IsInstalledCopy()
+        {
+            try
+            {
+                return string.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(InstalledExecutablePath), StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void InstallInteractive()
+        {
+            using (InstallForm form = new InstallForm(InstallDirectory))
+            {
+                if (form.ShowDialog() != DialogResult.OK)
+                {
+                    return;
+                }
+
+                try
+                {
+                    Install(form.CreateDesktopShortcut);
+                    MessageBox.Show(
+                        "Window Layout Restorer was installed successfully and is now running silently in the background.",
+                        "Installation complete",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Installation failed." + Environment.NewLine + Environment.NewLine + ex.Message, "Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private static void Install(bool createDesktopShortcut)
+        {
+            SignalInstalledInstanceExit();
+            Directory.CreateDirectory(InstallDirectory);
+            if (!string.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(InstalledExecutablePath), StringComparison.OrdinalIgnoreCase))
+            {
+                Exception copyError = null;
+                for (int attempt = 0; attempt < 20; attempt++)
+                {
+                    try
+                    {
+                        File.Copy(Application.ExecutablePath, InstalledExecutablePath, true);
+                        copyError = null;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        copyError = ex;
+                        Thread.Sleep(250);
+                    }
+                }
+                if (copyError != null) throw copyError;
+            }
+
+            Logger logger = new Logger();
+            AppSettings settings = new AppSettings();
+            settings.StartWithWindows = true;
+            settings.RestoreAfterWake = true;
+            settings.ShowTrayIcon = false;
+            settings.ShowNotifications = false;
+            new SettingsRepository(logger).Save(settings);
+            StartupManager.Apply(settings, logger, InstalledExecutablePath);
+
+            Directory.CreateDirectory(StartMenuDirectory);
+            CreateShortcut(Path.Combine(StartMenuDirectory, "Window Layout Restorer.lnk"), InstalledExecutablePath, "", "Restore and protect desktop window layouts");
+            CreateShortcut(Path.Combine(StartMenuDirectory, "Uninstall Window Layout Restorer.lnk"), InstalledExecutablePath, "--uninstall", "Remove Window Layout Restorer");
+
+            string desktopShortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Window Layout Restorer.lnk");
+            if (createDesktopShortcut)
+            {
+                CreateShortcut(desktopShortcut, InstalledExecutablePath, "", "Open Window Layout Restorer");
+            }
+            else if (File.Exists(desktopShortcut))
+            {
+                File.Delete(desktopShortcut);
+            }
+
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UninstallKeyPath))
+            {
+                if (key == null) throw new InvalidOperationException("Could not register the uninstaller.");
+                key.SetValue("DisplayName", AppPaths.AppName);
+                key.SetValue("DisplayVersion", Version);
+                key.SetValue("Publisher", "Onkar Cybersec");
+                key.SetValue("InstallLocation", InstallDirectory);
+                key.SetValue("DisplayIcon", InstalledExecutablePath);
+                key.SetValue("UninstallString", "\"" + InstalledExecutablePath + "\" --uninstall");
+                key.SetValue("QuietUninstallString", "\"" + InstalledExecutablePath + "\" --uninstall");
+                key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                key.SetValue("EstimatedSize", Math.Max(1, (int)(new FileInfo(InstalledExecutablePath).Length / 1024)), RegistryValueKind.DWord);
+            }
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = InstalledExecutablePath,
+                Arguments = "--background",
+                UseShellExecute = true
+            });
+        }
+
+        public static void UninstallInteractive()
+        {
+            using (UninstallForm form = new UninstallForm())
+            {
+                if (form.ShowDialog() != DialogResult.OK)
+                {
+                    return;
+                }
+
+                try
+                {
+                    BeginUninstall(form.RemoveUserData);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Uninstall failed." + Environment.NewLine + Environment.NewLine + ex.Message, "Uninstall", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private static void BeginUninstall(bool removeData)
+        {
+            SignalInstalledInstanceExit();
+
+            using (RegistryKey startup = Registry.CurrentUser.OpenSubKey(StartupKeyPath, true))
+            {
+                if (startup != null) startup.DeleteValue(StartupValueName, false);
+            }
+            Registry.CurrentUser.DeleteSubKeyTree(UninstallKeyPath, false);
+
+            if (Directory.Exists(StartMenuDirectory))
+            {
+                Directory.Delete(StartMenuDirectory, true);
+            }
+            string desktopShortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Window Layout Restorer.lnk");
+            if (File.Exists(desktopShortcut)) File.Delete(desktopShortcut);
+
+            string helperPath = Path.Combine(Path.GetTempPath(), "WindowLayoutRestorer-Uninstall-" + Guid.NewGuid().ToString("N") + ".exe");
+            File.Copy(Application.ExecutablePath, helperPath, true);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = helperPath,
+                Arguments = "--uninstall-helper \"" + InstallDirectory + "\" " + (removeData ? "true" : "false") + " " + Process.GetCurrentProcess().Id,
+                UseShellExecute = false
+            });
+        }
+
+        public static void FinishUninstall(string installDirectory, bool removeData, int parentProcessId)
+        {
+            try
+            {
+                if (parentProcessId > 0)
+                {
+                    try { Process.GetProcessById(parentProcessId).WaitForExit(10000); } catch { }
+                }
+                Thread.Sleep(700);
+
+                string expected = Path.GetFullPath(InstallDirectory).TrimEnd(Path.DirectorySeparatorChar);
+                string requested = Path.GetFullPath(installDirectory ?? "").TrimEnd(Path.DirectorySeparatorChar);
+                if (string.Equals(expected, requested, StringComparison.OrdinalIgnoreCase) && Directory.Exists(requested))
+                {
+                    for (int attempt = 0; attempt < 20 && Directory.Exists(requested); attempt++)
+                    {
+                        try { Directory.Delete(requested, true); }
+                        catch { Thread.Sleep(250); }
+                    }
+                }
+                if (removeData && Directory.Exists(AppPaths.AppDataDirectory))
+                {
+                    Directory.Delete(AppPaths.AppDataDirectory, true);
                 }
             }
             catch
             {
-                // Logging must never interrupt window restoration.
+                // The registrations are already removed; locked files can be cleaned up on reboot.
+            }
+            finally
+            {
+                NativeMethods.MoveFileEx(Application.ExecutablePath, null, NativeMethods.MOVEFILE_DELAY_UNTIL_REBOOT);
             }
         }
 
-        private void TryRotate()
+        private static void CreateShortcut(string shortcutPath, string targetPath, string arguments, string description)
         {
-            try
-            {
-                FileInfo info = new FileInfo(LogPath);
-                if (info.Exists && info.Length > 1024 * 1024)
-                {
-                    string oldPath = Path.Combine(AppPaths.AppDataDirectory, "WindowLayoutRestorer.old.log");
-                    if (File.Exists(oldPath))
-                    {
-                        File.Delete(oldPath);
-                    }
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) return;
+            object shell = Activator.CreateInstance(shellType);
+            object shortcut = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { shortcutPath });
+            Type shortcutType = shortcut.GetType();
+            shortcutType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { targetPath });
+            shortcutType.InvokeMember("Arguments", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { arguments });
+            shortcutType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { Path.GetDirectoryName(targetPath) });
+            shortcutType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { description });
+            shortcutType.InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { targetPath + ",0" });
+            shortcutType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
+            Marshal.FinalReleaseComObject(shortcut);
+            Marshal.FinalReleaseComObject(shell);
+        }
 
-                    File.Move(LogPath, oldPath);
-                }
-            }
-            catch
+        private static void SignalInstalledInstanceExit()
+        {
+            using (EventWaitHandle exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "WindowLayoutRestorer.ExitRequested"))
             {
-                // Best effort only.
+                exitEvent.Set();
+            }
+
+            foreach (Process process in Process.GetProcessesByName("Window Layout Restorer"))
+            {
+                if (process.Id == Process.GetCurrentProcess().Id) continue;
+                try
+                {
+                    if (string.Equals(process.MainModule.FileName, InstalledExecutablePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        process.WaitForExit(5000);
+                    }
+                }
+                catch { }
             }
         }
     }
@@ -304,6 +561,11 @@ namespace WindowLayoutRestorer
         private const string RunValueName = "Window Layout Restorer";
 
         public static void Apply(AppSettings settings, Logger logger)
+        {
+            Apply(settings, logger, Application.ExecutablePath);
+        }
+
+        public static void Apply(AppSettings settings, Logger logger, string executablePath)
         {
             try
             {
@@ -318,7 +580,7 @@ namespace WindowLayoutRestorer
                     object existing = key.GetValue(RunValueName);
                     if (settings.StartWithWindows)
                     {
-                        string command = "\"" + Application.ExecutablePath + "\" --background";
+                        string command = "\"" + executablePath + "\" --background";
                         if (!string.Equals(existing as string, command, StringComparison.OrdinalIgnoreCase))
                         {
                             key.SetValue(RunValueName, command, RegistryValueKind.String);
@@ -339,105 +601,133 @@ namespace WindowLayoutRestorer
         }
     }
 
-    internal sealed class TrayApplicationContext : ApplicationContext
+    internal sealed class BackgroundApplicationContext : ApplicationContext
     {
-        private NotifyIcon notifyIcon;
+        private const int ResumeRestoreDelayMilliseconds = 200;
+        private const int DisplaySettleDelayMilliseconds = 250;
+        private const int FastRetryMilliseconds = 200;
+        private const int SlowRetryMilliseconds = 1000;
+        private const int FastRestoreWindowMilliseconds = 3000;
+        private const int RestoreDeadlineSeconds = 45;
         private readonly Logger logger;
         private readonly SettingsRepository settingsRepository;
         private readonly LayoutService layoutService;
         private readonly System.Windows.Forms.Timer restoreTimer;
+        private readonly System.Windows.Forms.Timer activationTimer;
+        private readonly System.Windows.Forms.Timer autoSaveTimer;
+        private readonly EventWaitHandle showWindowEvent;
+        private readonly EventWaitHandle exitRequestedEvent;
         private AppSettings settings;
-        private bool trayIconVisible;
-        private int restoreAttemptsRemaining;
         private bool restorePending;
+        private DateTime restoreStartedUtc;
         private DateTime restoreRetryDeadlineUtc;
+        private DateTime lastDisplayChangeUtc;
+        private DashboardForm dashboard;
 
-        public TrayApplicationContext(LaunchOptions launchOptions)
+        public BackgroundApplicationContext(LaunchOptions launchOptions, EventWaitHandle showWindowEvent)
         {
+            this.showWindowEvent = showWindowEvent;
+            exitRequestedEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "WindowLayoutRestorer.ExitRequested");
             logger = new Logger();
             logger.Info("Application startup. EXE path: " + Application.ExecutablePath);
 
             settingsRepository = new SettingsRepository(logger);
             settings = settingsRepository.Load();
-            StartupManager.Apply(settings, logger);
+            if (launchOptions == null || !launchOptions.Portable)
+            {
+                StartupManager.Apply(settings, logger);
+            }
 
             layoutService = new LayoutService(logger);
             restoreTimer = new System.Windows.Forms.Timer();
-            restoreTimer.Interval = Math.Max(1, settings.RestoreRetryIntervalSeconds) * 1000;
+            restoreTimer.Interval = FastRetryMilliseconds;
             restoreTimer.Tick += RestoreTimerOnTick;
+            activationTimer = new System.Windows.Forms.Timer();
+            activationTimer.Interval = 300;
+            activationTimer.Tick += delegate
+            {
+                if (exitRequestedEvent.WaitOne(0))
+                {
+                    ExitThread();
+                    return;
+                }
+                if (this.showWindowEvent != null && this.showWindowEvent.WaitOne(0))
+                {
+                    ShowDashboard();
+                }
+            };
+            activationTimer.Start();
+            autoSaveTimer = new System.Windows.Forms.Timer();
+            autoSaveTimer.Interval = 1500;
+            autoSaveTimer.Tick += delegate
+            {
+                autoSaveTimer.Interval = 15000;
+                if (!restorePending && DateTime.UtcNow - lastDisplayChangeUtc > TimeSpan.FromSeconds(2))
+                {
+                    layoutService.SaveAutomaticLayout();
+                    RefreshDashboard();
+                }
+            };
+            autoSaveTimer.Start();
 
-            trayIconVisible = settings.ShowTrayIcon || (launchOptions != null && launchOptions.ForceTrayIcon);
-            if (trayIconVisible)
-            {
-                CreateTrayIcon();
-            }
-            else
-            {
-                logger.Info("Running in hidden background mode. No system tray icon will be shown.");
-            }
+            bool interactiveLaunch = launchOptions == null || !launchOptions.BackgroundOnly;
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            SystemEvents.SessionSwitch += OnSessionSwitch;
 
-            LogCurrentMonitors("startup");
-        }
-
-        private void CreateTrayIcon()
-        {
-            var menu = new ContextMenuStrip();
-            menu.Items.Add("Save Layout", null, delegate { SaveLayout(true); });
-            menu.Items.Add("Restore Layout", null, delegate { QueueRestore(1, true); });
-            menu.Items.Add("Open Settings", null, delegate { OpenSettings(); });
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Exit", null, delegate { ExitThread(); });
-
-            notifyIcon = new NotifyIcon();
-            notifyIcon.Icon = SystemIcons.Application;
-            notifyIcon.Text = AppPaths.AppName;
-            notifyIcon.ContextMenuStrip = menu;
-            notifyIcon.Visible = true;
-            notifyIcon.DoubleClick += delegate { QueueRestore(1, true); };
-        }
-
-        private void SaveLayout(bool showMessage)
-        {
-            try
+            if (interactiveLaunch)
             {
-                int count = layoutService.SaveLayout();
-                logger.Info("Layout saved. Windows saved: " + count);
-                if (showMessage && settings.ShowNotifications)
-                {
-                    ShowNotification("Layout saved", count + " windows saved.", ToolTipIcon.Info);
-                }
-            }
-            catch (Exception ex)
-            {
-                logger.Error("Save layout failed.", ex);
-                if (settings.ShowNotifications)
-                {
-                    ShowNotification("Save failed", ex.Message, ToolTipIcon.Error);
-                }
+                ShowDashboard();
             }
         }
 
-        private void QueueRestore(int initialDelaySeconds, bool showMessage)
+        private void ShowDashboard()
         {
+            if (dashboard == null || dashboard.IsDisposed)
+            {
+                dashboard = new DashboardForm(
+                    delegate { QueueRestore(1); },
+                    delegate { ExitThread(); });
+                dashboard.FormClosed += delegate { dashboard = null; };
+            }
+
+            RefreshDashboard();
+            dashboard.Show();
+            if (dashboard.WindowState == FormWindowState.Minimized)
+            {
+                dashboard.WindowState = FormWindowState.Normal;
+            }
+            dashboard.Activate();
+        }
+
+        private void RefreshDashboard()
+        {
+            if (dashboard == null || dashboard.IsDisposed)
+            {
+                return;
+            }
+
+            dashboard.RefreshOverview(layoutService.GetSummary(), MonitorService.GetMonitors());
+        }
+
+        private void QueueRestore(int initialDelayMilliseconds)
+        {
+            DateTime now = DateTime.UtcNow;
             restorePending = true;
-            restoreAttemptsRemaining = settings.RestoreRetryAttempts;
-            restoreRetryDeadlineUtc = DateTime.UtcNow.AddSeconds(Math.Max(1, initialDelaySeconds) + (settings.RestoreRetryAttempts * settings.RestoreRetryIntervalSeconds));
-            ScheduleRestoreAttempt(initialDelaySeconds);
-            logger.Info("Restore queued. Delay seconds: " + initialDelaySeconds + ", retry interval seconds: " + settings.RestoreRetryIntervalSeconds + ", max attempts: " + restoreAttemptsRemaining);
-
-            if (showMessage && settings.ShowNotifications)
+            restoreStartedUtc = now;
+            restoreRetryDeadlineUtc = now.AddSeconds(RestoreDeadlineSeconds);
+            ScheduleRestoreAttempt(initialDelayMilliseconds);
+            if (dashboard != null && !dashboard.IsDisposed)
             {
-                ShowNotification("Restore queued", "Waiting for monitors to reconnect, then restoring windows.", ToolTipIcon.Info);
+                dashboard.SetStatus("Restoring layout", "Waiting for displays and applications to become ready...", true);
             }
         }
 
-        private void ScheduleRestoreAttempt(int delaySeconds)
+        private void ScheduleRestoreAttempt(int delayMilliseconds)
         {
             restoreTimer.Stop();
-            restoreTimer.Interval = Math.Max(1, delaySeconds) * 1000;
+            restoreTimer.Interval = Math.Max(1, delayMilliseconds);
             restoreTimer.Start();
         }
 
@@ -449,48 +739,36 @@ namespace WindowLayoutRestorer
                 return;
             }
 
-            restoreTimer.Interval = Math.Max(1, settings.RestoreRetryIntervalSeconds) * 1000;
-
-            if (restoreAttemptsRemaining <= 0 || DateTime.UtcNow > restoreRetryDeadlineUtc)
+            restoreTimer.Stop();
+            if (DateTime.UtcNow > restoreRetryDeadlineUtc)
             {
                 restorePending = false;
-                restoreTimer.Stop();
-                logger.Info("Restore stopped because the 60-second retry window ended.");
+                RefreshDashboard();
                 return;
             }
 
             try
             {
                 RestoreResult result = layoutService.RestoreLayout();
-                restoreAttemptsRemaining--;
-                if (result.PendingWindows == 0 || restoreAttemptsRemaining <= 0 || DateTime.UtcNow > restoreRetryDeadlineUtc)
+                if (result.PendingWindows == 0)
                 {
                     restorePending = false;
-                    restoreTimer.Stop();
-                    logger.Info("Restore complete. Restored: " + result.RestoredWindows + ", pending: " + result.PendingWindows + ", topology ready: " + result.TopologyReady);
-                    if (settings.ShowNotifications)
+                    RefreshDashboard();
+                    if (dashboard != null && !dashboard.IsDisposed)
                     {
-                        ShowNotification(
-                            3000,
-                            "Restore complete",
-                            result.RestoredWindows + " restored, " + result.PendingWindows + " pending.",
-                            result.PendingWindows == 0 ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                        dashboard.SetStatus("Layout restored", result.RestoredWindows + " windows are in position.", false);
                     }
                 }
                 else
                 {
-                    logger.Info("Restore attempt finished. Restored: " + result.RestoredWindows + ", pending: " + result.PendingWindows + ", topology ready: " + result.TopologyReady + ", attempts left: " + restoreAttemptsRemaining);
+                    int elapsedMilliseconds = (int)(DateTime.UtcNow - restoreStartedUtc).TotalMilliseconds;
+                    ScheduleRestoreAttempt(elapsedMilliseconds < FastRestoreWindowMilliseconds ? FastRetryMilliseconds : SlowRetryMilliseconds);
                 }
             }
             catch (Exception ex)
             {
-                restorePending = false;
-                restoreTimer.Stop();
                 logger.Error("Restore failed.", ex);
-                if (settings.ShowNotifications)
-                {
-                    ShowNotification("Restore failed", ex.Message, ToolTipIcon.Error);
-                }
+                ScheduleRestoreAttempt(SlowRetryMilliseconds);
             }
         }
 
@@ -499,83 +777,51 @@ namespace WindowLayoutRestorer
             if (e.Mode == PowerModes.Suspend)
             {
                 logger.Info("Sleep or hibernate detected.");
-                SaveLayout(false);
+                if (layoutService.SaveAutomaticLayout())
+                {
+                    logger.Info("Last-known-good automatic layout captured before suspend.");
+                }
+                else
+                {
+                    logger.Info("Suspend snapshot was degraded; keeping the earlier good layout.");
+                }
             }
             else if (e.Mode == PowerModes.Resume)
             {
                 logger.Info("Wake/resume detected.");
                 if (settings.RestoreAfterWake)
                 {
-                    QueueRestore(settings.RestoreDelaySeconds, false);
+                    QueueRestore(ResumeRestoreDelayMilliseconds);
                 }
             }
         }
 
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
         {
-            logger.Info("Monitor reconnect or display settings change detected.");
-            LogCurrentMonitors("display change");
+            lastDisplayChangeUtc = DateTime.UtcNow;
             if (restorePending)
             {
-                ScheduleRestoreAttempt(1);
-                logger.Info("Pending restore moved earlier after display change without resetting the retry window.");
+                // Coalesce Windows' burst of topology notifications before moving anything.
+                ScheduleRestoreAttempt(DisplaySettleDelayMilliseconds);
             }
         }
 
-        private void OpenSettings()
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
         {
-            try
+            if (e.Reason == SessionSwitchReason.SessionLock && !restorePending)
             {
-                using (SettingsForm form = new SettingsForm(settings, AppPaths.AppDataDirectory, logger.LogPath))
+                layoutService.SaveAutomaticLayout();
+            }
+            else if (e.Reason == SessionSwitchReason.SessionUnlock && settings.RestoreAfterWake)
+            {
+                if (restorePending)
                 {
-                    if (form.ShowDialog() == DialogResult.OK)
-                    {
-                        settings = form.Settings;
-                        settingsRepository.Save(settings);
-                        StartupManager.Apply(settings, logger);
-                        logger.Info("Settings saved.");
-                        if (settings.ShowNotifications)
-                        {
-                            ShowNotification("Settings saved", "Window Layout Restorer settings were updated.", ToolTipIcon.Info);
-                        }
-                    }
+                    ScheduleRestoreAttempt(1);
                 }
-            }
-            catch (Exception ex)
-            {
-                logger.Error("Could not open or save settings.", ex);
-                if (settings.ShowNotifications)
+                else
                 {
-                    ShowNotification("Settings failed", ex.Message, ToolTipIcon.Error);
+                    QueueRestore(1);
                 }
-            }
-        }
-
-        private void ShowNotification(string title, string text, ToolTipIcon icon)
-        {
-            ShowNotification(3000, title, text, icon);
-        }
-
-        private void ShowNotification(int timeout, string title, string text, ToolTipIcon icon)
-        {
-            if (notifyIcon != null && notifyIcon.Visible)
-            {
-                notifyIcon.ShowBalloonTip(timeout, title, text, icon);
-            }
-        }
-
-        private void LogCurrentMonitors(string reason)
-        {
-            try
-            {
-                foreach (MonitorInfoModel monitor in MonitorService.GetMonitors())
-                {
-                    logger.Info("Monitor detected (" + reason + "): #" + monitor.Index + " " + monitor.DeviceName + " " + monitor.FriendlyName + " " + monitor.DeviceId + " " + monitor.X + "," + monitor.Y + " " + monitor.Width + "x" + monitor.Height + (monitor.Primary ? " primary" : ""));
-                }
-            }
-            catch (Exception ex)
-            {
-                logger.Error("Could not log monitor list.", ex);
             }
         }
 
@@ -583,14 +829,463 @@ namespace WindowLayoutRestorer
         {
             logger.Info("Application exit requested.");
             restoreTimer.Stop();
+            activationTimer.Stop();
+            autoSaveTimer.Stop();
+            exitRequestedEvent.Dispose();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
-            if (notifyIcon != null)
-            {
-                notifyIcon.Visible = false;
-                notifyIcon.Dispose();
-            }
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
             base.ExitThreadCore();
+        }
+    }
+
+    internal sealed class InstallForm : Form
+    {
+        private readonly CheckBox desktopCheckBox;
+
+        public InstallForm(string installDirectory)
+        {
+            Text = "Install " + AppPaths.AppName;
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ClientSize = new Size(650, 480);
+            BackColor = Color.White;
+            Font = new Font("Segoe UI", 9.5f);
+            Icon = AppIcon.Current;
+
+            Panel banner = new Panel();
+            banner.Dock = DockStyle.Top;
+            banner.Height = 138;
+            banner.BackColor = Color.FromArgb(15, 23, 42);
+            Controls.Add(banner);
+
+            Label icon = MakeLabel("▣", 32f, FontStyle.Bold, Color.FromArgb(96, 165, 250));
+            icon.Location = new Point(38, 35);
+            banner.Controls.Add(icon);
+            Label title = MakeLabel("Window Layout Restorer", 20f, FontStyle.Bold, Color.White);
+            title.Location = new Point(94, 29);
+            banner.Controls.Add(title);
+            Label subtitle = MakeLabel("Keep your desktop organized across sleep, wake, and display reconnects.", 10f, FontStyle.Regular, Color.FromArgb(203, 213, 225));
+            subtitle.Location = new Point(97, 72);
+            banner.Controls.Add(subtitle);
+
+            Label heading = MakeLabel("Ready to install", 14f, FontStyle.Bold, Color.FromArgb(15, 23, 42));
+            heading.Location = new Point(40, 166);
+            Controls.Add(heading);
+            Label pathLabel = MakeLabel("Install location", 8.5f, FontStyle.Bold, Color.FromArgb(71, 85, 105));
+            pathLabel.Location = new Point(42, 205);
+            Controls.Add(pathLabel);
+            TextBox pathBox = new TextBox();
+            pathBox.ReadOnly = true;
+            pathBox.Text = installDirectory;
+            pathBox.Location = new Point(42, 228);
+            pathBox.Size = new Size(566, 28);
+            pathBox.BackColor = Color.FromArgb(248, 250, 252);
+            pathBox.BorderStyle = BorderStyle.FixedSingle;
+            Controls.Add(pathBox);
+
+            Label automatic = MakeLabel("Automatic mode", 10f, FontStyle.Bold, Color.FromArgb(15, 23, 42));
+            automatic.Location = new Point(42, 280);
+            Controls.Add(automatic);
+            Label automaticDetail = MakeLabel("Starts with Windows, captures layouts automatically, and stays hidden with no tray icon.", 9f, FontStyle.Regular, Color.FromArgb(71, 85, 105));
+            automaticDetail.Location = new Point(42, 307);
+            Controls.Add(automaticDetail);
+            desktopCheckBox = MakeCheckBox("Create a desktop shortcut", true, 42, 348);
+            Controls.Add(desktopCheckBox);
+
+            Label scope = MakeLabel("Installs only for your Windows account. Administrator access is not required.", 8.5f, FontStyle.Regular, Color.FromArgb(100, 116, 139));
+            scope.Location = new Point(42, 391);
+            Controls.Add(scope);
+
+            Button cancel = MakeButton("Cancel", Color.White, Color.FromArgb(15, 23, 42), 104);
+            cancel.Location = new Point(382, 425);
+            cancel.FlatAppearance.BorderSize = 1;
+            cancel.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            cancel.DialogResult = DialogResult.Cancel;
+            Controls.Add(cancel);
+            Button install = MakeButton("Install", Color.FromArgb(37, 99, 235), Color.White, 116);
+            install.Location = new Point(492, 425);
+            install.Click += delegate { DialogResult = DialogResult.OK; Close(); };
+            Controls.Add(install);
+            AcceptButton = install;
+            CancelButton = cancel;
+        }
+
+        public bool CreateDesktopShortcut { get { return desktopCheckBox.Checked; } }
+
+        private static CheckBox MakeCheckBox(string text, bool value, int x, int y)
+        {
+            CheckBox checkBox = new CheckBox();
+            checkBox.Text = text;
+            checkBox.Checked = value;
+            checkBox.AutoSize = true;
+            checkBox.Location = new Point(x, y);
+            checkBox.ForeColor = Color.FromArgb(30, 41, 59);
+            return checkBox;
+        }
+
+        private static Label MakeLabel(string text, float size, FontStyle style, Color color)
+        {
+            Label label = new Label();
+            label.Text = text;
+            label.Font = new Font("Segoe UI", size, style);
+            label.ForeColor = color;
+            label.AutoSize = true;
+            return label;
+        }
+
+        private static Button MakeButton(string text, Color background, Color foreground, int width)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.Size = new Size(width, 38);
+            button.FlatStyle = FlatStyle.Flat;
+            button.FlatAppearance.BorderSize = 0;
+            button.BackColor = background;
+            button.ForeColor = foreground;
+            button.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            button.Cursor = Cursors.Hand;
+            return button;
+        }
+    }
+
+    internal sealed class UninstallForm : Form
+    {
+        private readonly CheckBox removeDataCheckBox;
+
+        public UninstallForm()
+        {
+            Text = "Uninstall " + AppPaths.AppName;
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ClientSize = new Size(540, 310);
+            BackColor = Color.White;
+            Font = new Font("Segoe UI", 9.5f);
+            Icon = AppIcon.Current;
+
+            Panel banner = new Panel();
+            banner.Dock = DockStyle.Top;
+            banner.Height = 86;
+            banner.BackColor = Color.FromArgb(15, 23, 42);
+            Controls.Add(banner);
+            Label title = new Label();
+            title.Text = "Uninstall Window Layout Restorer";
+            title.Font = new Font("Segoe UI", 17f, FontStyle.Bold);
+            title.ForeColor = Color.White;
+            title.AutoSize = true;
+            title.Location = new Point(30, 27);
+            banner.Controls.Add(title);
+
+            Label question = new Label();
+            question.Text = "Remove Window Layout Restorer from this computer?";
+            question.Font = new Font("Segoe UI", 11f, FontStyle.Bold);
+            question.ForeColor = Color.FromArgb(15, 23, 42);
+            question.AutoSize = true;
+            question.Location = new Point(30, 117);
+            Controls.Add(question);
+            Label detail = new Label();
+            detail.Text = "The background process, startup entry, shortcuts, and installed app will be removed.";
+            detail.ForeColor = Color.FromArgb(71, 85, 105);
+            detail.AutoSize = true;
+            detail.Location = new Point(31, 151);
+            Controls.Add(detail);
+
+            removeDataCheckBox = new CheckBox();
+            removeDataCheckBox.Text = "Also remove saved layouts and settings";
+            removeDataCheckBox.AutoSize = true;
+            removeDataCheckBox.Location = new Point(31, 194);
+            Controls.Add(removeDataCheckBox);
+
+            Button cancel = new Button();
+            cancel.Text = "Cancel";
+            cancel.Size = new Size(100, 38);
+            cancel.Location = new Point(306, 246);
+            cancel.FlatStyle = FlatStyle.Flat;
+            cancel.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            cancel.BackColor = Color.White;
+            cancel.DialogResult = DialogResult.Cancel;
+            Controls.Add(cancel);
+            Button uninstall = new Button();
+            uninstall.Text = "Uninstall";
+            uninstall.Size = new Size(104, 38);
+            uninstall.Location = new Point(412, 246);
+            uninstall.FlatStyle = FlatStyle.Flat;
+            uninstall.FlatAppearance.BorderSize = 0;
+            uninstall.BackColor = Color.FromArgb(220, 38, 38);
+            uninstall.ForeColor = Color.White;
+            uninstall.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            uninstall.Click += delegate { DialogResult = DialogResult.OK; Close(); };
+            Controls.Add(uninstall);
+            AcceptButton = uninstall;
+            CancelButton = cancel;
+        }
+
+        public bool RemoveUserData { get { return removeDataCheckBox.Checked; } }
+    }
+
+    internal sealed class DashboardForm : Form
+    {
+        private static readonly Color Navy = Color.FromArgb(15, 23, 42);
+        private static readonly Color Slate = Color.FromArgb(71, 85, 105);
+        private static readonly Color Canvas = Color.FromArgb(244, 247, 251);
+        private static readonly Color Accent = Color.FromArgb(37, 99, 235);
+        private static readonly Color Success = Color.FromArgb(5, 150, 105);
+        private readonly Action restoreAction;
+        private readonly Action exitAction;
+        private readonly Label statusTitle;
+        private readonly Label statusDetail;
+        private readonly Label statusIndicator;
+        private readonly Label windowsValue;
+        private readonly Label monitorsValue;
+        private readonly Label savedValue;
+        private bool allowClose;
+
+        public DashboardForm(Action restoreAction, Action exitAction)
+        {
+            this.restoreAction = restoreAction;
+            this.exitAction = exitAction;
+
+            Text = AppPaths.AppName;
+            StartPosition = FormStartPosition.CenterScreen;
+            MinimumSize = new Size(900, 480);
+            ClientSize = new Size(1020, 540);
+            BackColor = Canvas;
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            Icon = AppIcon.Current;
+
+            Panel sidebar = BuildSidebar();
+            Controls.Add(sidebar);
+
+            Panel content = new Panel();
+            content.Dock = DockStyle.Fill;
+            content.Padding = new Padding(32, 26, 32, 28);
+            content.BackColor = Canvas;
+            Controls.Add(content);
+            content.BringToFront();
+
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.ColumnCount = 1;
+            layout.RowCount = 5;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 70));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 84));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 18));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            content.Controls.Add(layout);
+
+            Panel heading = new Panel();
+            heading.Dock = DockStyle.Fill;
+            heading.BackColor = Canvas;
+            Label pageTitle = MakeLabel("Overview", 24f, FontStyle.Bold, Navy);
+            pageTitle.Location = new Point(0, 0);
+            Label pageSubtitle = MakeLabel("Keep every window exactly where you left it.", 10f, FontStyle.Regular, Slate);
+            pageSubtitle.Location = new Point(2, 40);
+            heading.Controls.Add(pageTitle);
+            heading.Controls.Add(pageSubtitle);
+            layout.Controls.Add(heading, 0, 0);
+
+            Panel statusCard = MakeCard();
+            statusIndicator = MakeLabel("●", 16f, FontStyle.Regular, Success);
+            statusIndicator.Location = new Point(20, 22);
+            statusTitle = MakeLabel("Protection is active", 12f, FontStyle.Bold, Navy);
+            statusTitle.Location = new Point(52, 15);
+            statusDetail = MakeLabel("Layouts will restore automatically after wake.", 9f, FontStyle.Regular, Slate);
+            statusDetail.Location = new Point(54, 43);
+            statusCard.Controls.Add(statusIndicator);
+            statusCard.Controls.Add(statusTitle);
+            statusCard.Controls.Add(statusDetail);
+            layout.Controls.Add(statusCard, 0, 1);
+
+            TableLayoutPanel metrics = new TableLayoutPanel();
+            metrics.Dock = DockStyle.Fill;
+            metrics.ColumnCount = 3;
+            metrics.RowCount = 1;
+            metrics.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+            metrics.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+            metrics.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34f));
+            metrics.Padding = new Padding(0);
+            windowsValue = AddMetricCard(metrics, 0, "PROTECTED WINDOWS", "—", "Captured automatically");
+            monitorsValue = AddMetricCard(metrics, 1, "DISPLAYS ONLINE", "—", "Currently connected");
+            savedValue = AddMetricCard(metrics, 2, "LAST CAPTURE", "Not yet", "Most recent protected layout");
+            layout.Controls.Add(metrics, 0, 3);
+
+            Panel actions = MakeCard();
+            Label actionTitle = MakeLabel("Automatic protection", 11f, FontStyle.Bold, Navy);
+            actionTitle.Location = new Point(20, 15);
+            Button restoreButton = MakeButton("Restore now", Color.White, Navy, 138);
+            restoreButton.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            restoreButton.FlatAppearance.BorderSize = 1;
+            restoreButton.Location = new Point(20, 49);
+            restoreButton.Click += delegate { this.restoreAction(); };
+            Label actionHint = MakeLabel("Layouts are captured automatically while the desktop is stable. No manual save is needed.", 9f, FontStyle.Regular, Slate);
+            actionHint.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            actionHint.AutoSize = false;
+            actionHint.TextAlign = ContentAlignment.MiddleRight;
+            actionHint.Location = new Point(370, 48);
+            actionHint.Size = new Size(360, 40);
+            actions.Resize += delegate { actionHint.Left = Math.Max(200, actions.ClientSize.Width - actionHint.Width - 20); };
+            actions.Controls.Add(actionTitle);
+            actions.Controls.Add(restoreButton);
+            actions.Controls.Add(actionHint);
+            layout.Controls.Add(actions, 0, 4);
+
+            FormClosing += DashboardFormClosing;
+        }
+
+        private Panel BuildSidebar()
+        {
+            Panel sidebar = new Panel();
+            sidebar.Dock = DockStyle.Left;
+            sidebar.Width = 220;
+            sidebar.BackColor = Navy;
+            sidebar.Padding = new Padding(18, 24, 18, 20);
+
+            Label mark = MakeLabel("▣", 22f, FontStyle.Bold, Color.FromArgb(96, 165, 250));
+            mark.Location = new Point(20, 25);
+            Label brand = MakeLabel("Window Layout", 13f, FontStyle.Bold, Color.White);
+            brand.Location = new Point(58, 24);
+            Label brand2 = MakeLabel("Restorer", 10f, FontStyle.Regular, Color.FromArgb(148, 163, 184));
+            brand2.Location = new Point(59, 49);
+            sidebar.Controls.Add(mark);
+            sidebar.Controls.Add(brand);
+            sidebar.Controls.Add(brand2);
+
+            Button overview = MakeNavButton("  Overview", true);
+            overview.Location = new Point(18, 112);
+            sidebar.Controls.Add(overview);
+
+            Label footer = MakeLabel("Runs invisibly after you close this window. No tray icon is created.", 8.5f, FontStyle.Regular, Color.FromArgb(148, 163, 184));
+            footer.AutoSize = false;
+            footer.Size = new Size(180, 42);
+            footer.Location = new Point(20, 408);
+            footer.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+            sidebar.Controls.Add(footer);
+
+            Button exit = MakeNavButton("  Exit application", false);
+            exit.Location = new Point(18, 464);
+            exit.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+            exit.Click += delegate
+            {
+                allowClose = true;
+                exitAction();
+                Close();
+            };
+            sidebar.Controls.Add(exit);
+            return sidebar;
+        }
+
+        public void RefreshOverview(LayoutSummary summary, List<MonitorInfoModel> monitors)
+        {
+            windowsValue.Text = summary != null && summary.HasLayout ? summary.WindowCount.ToString() : "0";
+            monitorsValue.Text = (monitors == null ? 0 : monitors.Count).ToString();
+            savedValue.Text = summary != null && summary.HasLayout && summary.SavedAt != DateTime.MinValue
+                ? FriendlyTime(summary.SavedAt)
+                : "Not yet";
+        }
+
+        public void SetStatus(string title, string detail, bool busy)
+        {
+            statusTitle.Text = title;
+            statusDetail.Text = detail;
+            statusIndicator.Text = busy ? "◌" : "●";
+            statusIndicator.ForeColor = busy ? Accent : Success;
+        }
+
+        private void DashboardFormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (!allowClose && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+            }
+        }
+
+        private static string FriendlyTime(DateTime value)
+        {
+            TimeSpan age = DateTime.Now - value;
+            if (age.TotalMinutes < 1) return "Just now";
+            if (age.TotalHours < 1) return ((int)age.TotalMinutes) + " min ago";
+            if (age.TotalDays < 1) return ((int)age.TotalHours) + " hr ago";
+            return value.ToString("d MMM, h:mm tt");
+        }
+
+        private static Panel MakeCard()
+        {
+            Panel panel = new Panel();
+            panel.Dock = DockStyle.Fill;
+            panel.Margin = new Padding(5);
+            panel.BackColor = Color.White;
+            panel.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                Control control = (Control)sender;
+                using (Pen pen = new Pen(Color.FromArgb(226, 232, 240)))
+                {
+                    e.Graphics.DrawRectangle(pen, 0, 0, control.ClientSize.Width - 1, control.ClientSize.Height - 1);
+                }
+            };
+            return panel;
+        }
+
+        private static Label AddMetricCard(TableLayoutPanel parent, int column, string caption, string value, string detail)
+        {
+            Panel card = MakeCard();
+            card.Margin = new Padding(column == 0 ? 0 : 6, 0, column == 2 ? 0 : 6, 0);
+            Label captionLabel = MakeLabel(caption, 8f, FontStyle.Bold, Slate);
+            captionLabel.Location = new Point(18, 16);
+            Label valueLabel = MakeLabel(value, 23f, FontStyle.Bold, Navy);
+            valueLabel.Location = new Point(17, 40);
+            Label detailLabel = MakeLabel(detail, 8.5f, FontStyle.Regular, Slate);
+            detailLabel.Location = new Point(19, 85);
+            card.Controls.Add(captionLabel);
+            card.Controls.Add(valueLabel);
+            card.Controls.Add(detailLabel);
+            parent.Controls.Add(card, column, 0);
+            return valueLabel;
+        }
+
+        private static Label MakeLabel(string text, float size, FontStyle style, Color color)
+        {
+            Label label = new Label();
+            label.Text = text;
+            label.Font = new Font("Segoe UI", size, style);
+            label.ForeColor = color;
+            label.AutoSize = true;
+            return label;
+        }
+
+        private static Button MakeButton(string text, Color background, Color foreground, int width)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.Size = new Size(width, 38);
+            button.FlatStyle = FlatStyle.Flat;
+            button.FlatAppearance.BorderSize = 0;
+            button.BackColor = background;
+            button.ForeColor = foreground;
+            button.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            button.Cursor = Cursors.Hand;
+            return button;
+        }
+
+        private static Button MakeNavButton(string text, bool selected)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.TextAlign = ContentAlignment.MiddleLeft;
+            button.Size = new Size(184, 40);
+            button.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            button.FlatStyle = FlatStyle.Flat;
+            button.FlatAppearance.BorderSize = 0;
+            button.BackColor = selected ? Color.FromArgb(30, 41, 59) : Navy;
+            button.ForeColor = selected ? Color.White : Color.FromArgb(203, 213, 225);
+            button.Font = new Font("Segoe UI", 9.5f, selected ? FontStyle.Bold : FontStyle.Regular);
+            button.Cursor = Cursors.Hand;
+            return button;
         }
     }
 
@@ -610,16 +1305,20 @@ namespace WindowLayoutRestorer
             Settings = currentSettings.Clone();
             this.settingsFolder = settingsFolder;
 
-            Text = AppPaths.AppName + " Settings";
+            Text = "Settings — " + AppPaths.AppName;
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(520, 360);
+            ClientSize = new Size(620, 470);
+            BackColor = Color.FromArgb(244, 247, 251);
+            Font = new Font("Segoe UI", 9.5f);
+            Icon = AppIcon.Current;
 
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
-            layout.Padding = new Padding(14);
+            layout.Padding = new Padding(28, 24, 28, 22);
+            layout.BackColor = BackColor;
             layout.ColumnCount = 2;
             layout.RowCount = 10;
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
@@ -634,8 +1333,9 @@ namespace WindowLayoutRestorer
             Controls.Add(layout);
 
             Label title = new Label();
-            title.Text = AppPaths.AppName;
-            title.Font = new Font(Font, FontStyle.Bold);
+            title.Text = "Settings";
+            title.Font = new Font("Segoe UI", 20f, FontStyle.Bold);
+            title.ForeColor = Color.FromArgb(15, 23, 42);
             title.AutoSize = true;
             layout.Controls.Add(title, 0, 0);
             layout.SetColumnSpan(title, 2);
@@ -701,6 +1401,9 @@ namespace WindowLayoutRestorer
             pathsBox.ScrollBars = ScrollBars.Vertical;
             pathsBox.Text = "Settings folder:" + Environment.NewLine + settingsFolder + Environment.NewLine + Environment.NewLine + "Log file:" + Environment.NewLine + logPath;
             pathsBox.Dock = DockStyle.Fill;
+            pathsBox.BackColor = Color.White;
+            pathsBox.ForeColor = Color.FromArgb(71, 85, 105);
+            pathsBox.BorderStyle = BorderStyle.FixedSingle;
             layout.Controls.Add(pathsBox, 0, 8);
             layout.SetColumnSpan(pathsBox, 2);
 
@@ -710,17 +1413,28 @@ namespace WindowLayoutRestorer
 
             Button saveButton = new Button();
             saveButton.Text = "Save";
-            saveButton.Width = 90;
+            saveButton.Size = new Size(100, 36);
+            saveButton.FlatStyle = FlatStyle.Flat;
+            saveButton.FlatAppearance.BorderSize = 0;
+            saveButton.BackColor = Color.FromArgb(37, 99, 235);
+            saveButton.ForeColor = Color.White;
+            saveButton.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
             saveButton.Click += delegate { SaveAndClose(); };
 
             Button cancelButton = new Button();
             cancelButton.Text = "Cancel";
-            cancelButton.Width = 90;
+            cancelButton.Size = new Size(100, 36);
+            cancelButton.FlatStyle = FlatStyle.Flat;
+            cancelButton.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            cancelButton.BackColor = Color.White;
             cancelButton.DialogResult = DialogResult.Cancel;
 
             Button openFolderButton = new Button();
             openFolderButton.Text = "Open Folder";
-            openFolderButton.Width = 105;
+            openFolderButton.Size = new Size(110, 36);
+            openFolderButton.FlatStyle = FlatStyle.Flat;
+            openFolderButton.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            openFolderButton.BackColor = Color.White;
             openFolderButton.Click += delegate { OpenSettingsFolder(); };
 
             buttons.Controls.Add(saveButton);
@@ -785,6 +1499,7 @@ namespace WindowLayoutRestorer
     internal sealed class LayoutService
     {
         private readonly string layoutPath;
+        private readonly string autoLayoutPath;
         private readonly Logger logger;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
 
@@ -792,6 +1507,7 @@ namespace WindowLayoutRestorer
         {
             this.logger = logger;
             layoutPath = AppPaths.LayoutPath;
+            autoLayoutPath = AppPaths.AutoLayoutPath;
 
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string oldLayoutPath = Path.Combine(localAppData, "MonitorLayoutKeeper", "layout.json");
@@ -802,38 +1518,101 @@ namespace WindowLayoutRestorer
             }
         }
 
-        public int SaveLayout()
+        public bool SaveAutomaticLayout()
+        {
+            try
+            {
+                LayoutFile current = CaptureLayout();
+                if (current.Windows.Count == 0)
+                {
+                    return false;
+                }
+
+                LayoutFile baseline = ReadLayout(autoLayoutPath) ?? ReadLayout(layoutPath);
+                if (baseline != null && baseline.Windows != null && baseline.Windows.Count > 0)
+                {
+                    int baselineMonitorCount = baseline.Monitors == null ? 0 : baseline.Monitors.Count;
+                    if (current.Monitors.Count < baselineMonitorCount)
+                    {
+                        return false;
+                    }
+
+                    if (current.Windows.Count < Math.Max(1, (int)Math.Ceiling(baseline.Windows.Count * 0.60)))
+                    {
+                        return false;
+                    }
+
+                    if (CountUsedMonitors(current) < CountUsedMonitors(baseline))
+                    {
+                        return false;
+                    }
+
+                    if (AllWindowsOnPrimary(current) && !AllWindowsOnPrimary(baseline))
+                    {
+                        return false;
+                    }
+                }
+
+                WriteLayout(autoLayoutPath, current);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                logger.Error("Could not update the automatic layout.", ex);
+                return false;
+            }
+        }
+
+        private LayoutFile CaptureLayout()
         {
             List<MonitorInfoModel> monitors = MonitorService.GetMonitors();
             List<WindowInfoModel> windows = WindowService.GetVisibleApplicationWindows(monitors);
-            foreach (MonitorInfoModel monitor in monitors)
-            {
-                logger.Info("Monitor detected (save): #" + monitor.Index + " " + monitor.DeviceName + " " + monitor.FriendlyName + " " + monitor.DeviceId + " " + monitor.X + "," + monitor.Y + " " + monitor.Width + "x" + monitor.Height + (monitor.Primary ? " primary" : ""));
-            }
 
             LayoutFile layout = new LayoutFile();
             layout.SavedAt = DateTime.Now.ToString("o");
+            layout.CaptureReason = "automatic";
             layout.Monitors = monitors;
             layout.Windows = windows;
+            return layout;
+        }
 
-            File.WriteAllText(layoutPath, serializer.Serialize(layout));
-            return windows.Count;
+        public LayoutSummary GetSummary()
+        {
+            try
+            {
+                LayoutFile layout = GetPreferredLayout();
+                if (layout == null)
+                {
+                    return new LayoutSummary();
+                }
+
+                DateTime savedAt;
+                DateTime.TryParse(layout.SavedAt, out savedAt);
+                return new LayoutSummary
+                {
+                    HasLayout = true,
+                    SavedAt = savedAt,
+                    WindowCount = layout.Windows == null ? 0 : layout.Windows.Count,
+                    MonitorCount = layout.Monitors == null ? 0 : layout.Monitors.Count
+                };
+            }
+            catch (Exception ex)
+            {
+                logger.Error("Could not read layout summary.", ex);
+                return new LayoutSummary();
+            }
         }
 
         public RestoreResult RestoreLayout()
         {
-            if (!File.Exists(layoutPath))
-            {
-                logger.Info("Restore skipped. No saved layout file exists.");
-                return new RestoreResult();
-            }
-
-            LayoutFile layout = serializer.Deserialize<LayoutFile>(File.ReadAllText(layoutPath));
+            LayoutFile layout = GetPreferredLayout();
             if (layout == null || layout.Windows == null)
             {
                 logger.Info("Restore skipped. Saved layout file is empty or invalid.");
                 return new RestoreResult();
             }
+
+            logger.Info("Restoring " + layout.CaptureReason + " layout saved at " + layout.SavedAt + ".");
 
             List<MonitorInfoModel> currentMonitors = MonitorService.GetMonitors();
             foreach (MonitorInfoModel monitor in currentMonitors)
@@ -863,6 +1642,7 @@ namespace WindowLayoutRestorer
             int pending = 0;
             HashSet<IntPtr> usedHandles = new HashSet<IntPtr>();
             List<NativeMethods.WindowHandleInfo> currentWindows = WindowService.GetCandidateWindowHandles();
+            List<WindowRestoreOperation> operations = new List<WindowRestoreOperation>();
 
             foreach (WindowInfoModel saved in layout.Windows)
             {
@@ -883,31 +1663,90 @@ namespace WindowLayoutRestorer
                 }
 
                 usedHandles.Add(current.Handle);
-                RestoreWindow(saved, targetMonitor, current.Handle);
-                logger.Info("Window restored: " + saved.ProcessName + " - " + saved.WindowTitle + " -> monitor #" + targetMonitor.Index + " " + targetMonitor.DeviceName);
+                WindowRestoreOperation operation = BuildRestoreOperation(saved, targetMonitor, current.Handle, currentMonitors);
+                if (operation != null)
+                {
+                    operations.Add(operation);
+                }
                 restored++;
             }
 
+            ApplyRestoreOperations(operations);
             return new RestoreResult { RestoredWindows = restored, PendingWindows = pending };
+        }
+
+        private LayoutFile GetPreferredLayout()
+        {
+            LayoutFile automatic = ReadLayout(autoLayoutPath);
+            return automatic ?? ReadLayout(layoutPath);
+        }
+
+        private LayoutFile ReadLayout(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return null;
+                return serializer.Deserialize<LayoutFile>(File.ReadAllText(path));
+            }
+            catch (Exception ex)
+            {
+                logger.Error("Could not read saved layout: " + path, ex);
+                return null;
+            }
+        }
+
+        private void WriteLayout(string path, LayoutFile layout)
+        {
+            string temporaryPath = path + ".tmp";
+            File.WriteAllText(temporaryPath, serializer.Serialize(layout));
+            File.Copy(temporaryPath, path, true);
+            File.Delete(temporaryPath);
+        }
+
+        private static int CountUsedMonitors(LayoutFile layout)
+        {
+            if (layout == null || layout.Windows == null) return 0;
+            return layout.Windows
+                .Select(w => HasText(w.MonitorDeviceId) ? w.MonitorDeviceId : (w.MonitorDeviceName ?? "") + "|" + w.MonitorIndex)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Count();
+        }
+
+        private static bool AllWindowsOnPrimary(LayoutFile layout)
+        {
+            if (layout == null || layout.Windows == null || layout.Windows.Count == 0 || layout.Monitors == null)
+            {
+                return false;
+            }
+
+            MonitorInfoModel primary = layout.Monitors.FirstOrDefault(m => m.Primary);
+            if (primary == null) return false;
+            return layout.Windows.All(w =>
+                (HasText(primary.DeviceId) && SameText(w.MonitorDeviceId, primary.DeviceId)) ||
+                SameText(w.MonitorDeviceName, primary.DeviceName));
         }
 
         private static List<MonitorInfoModel> GetExpectedMonitors(LayoutFile layout)
         {
-            if (layout.Monitors != null && layout.Monitors.Count > 0)
-            {
-                return layout.Monitors;
-            }
-
+            // Only displays that actually contain saved windows can block a restore.
+            // An unused, slow USB display must not delay the entire desktop.
             List<MonitorInfoModel> expected = new List<MonitorInfoModel>();
             foreach (WindowInfoModel window in layout.Windows)
             {
-                MonitorInfoModel monitor = new MonitorInfoModel
+                MonitorInfoModel monitor = layout.Monitors == null ? null : layout.Monitors.FirstOrDefault(savedMonitor =>
+                    (HasText(window.MonitorDeviceId) && SameText(savedMonitor.DeviceId, window.MonitorDeviceId)) ||
+                    (HasText(window.MonitorDeviceName) && SameText(savedMonitor.DeviceName, window.MonitorDeviceName)) ||
+                    (window.MonitorIndex > 0 && savedMonitor.Index == window.MonitorIndex));
+                if (monitor == null)
                 {
-                    Index = window.MonitorIndex,
-                    DeviceName = window.MonitorDeviceName,
-                    DeviceId = window.MonitorDeviceId,
-                    FriendlyName = window.MonitorFriendlyName
-                };
+                    monitor = new MonitorInfoModel
+                    {
+                        Index = window.MonitorIndex,
+                        DeviceName = window.MonitorDeviceName,
+                        DeviceId = window.MonitorDeviceId,
+                        FriendlyName = window.MonitorFriendlyName
+                    };
+                }
 
                 if (!expected.Any(existing => SameMonitorIdentity(existing, monitor)))
                 {
@@ -969,6 +1808,13 @@ namespace WindowLayoutRestorer
                 return byDeviceId;
             }
 
+            // A saved hardware ID is authoritative. Do not mistake another display with
+            // the same temporary Windows index for a monitor that is still reconnecting.
+            if (HasText(saved.DeviceId))
+            {
+                return null;
+            }
+
             MonitorInfoModel byFriendlyName = FindUniqueByFriendlyName(available, saved.FriendlyName);
             if (byFriendlyName != null)
             {
@@ -979,6 +1825,11 @@ namespace WindowLayoutRestorer
             if (byDeviceName != null)
             {
                 return byDeviceName;
+            }
+
+            if (HasText(saved.FriendlyName) || HasText(saved.DeviceName))
+            {
+                return null;
             }
 
             return available.FirstOrDefault(m => saved.Index > 0 && m.Index == saved.Index);
@@ -1024,7 +1875,7 @@ namespace WindowLayoutRestorer
                  saved.WindowTitle.IndexOf(w.Title, StringComparison.OrdinalIgnoreCase) >= 0));
         }
 
-        private static void RestoreWindow(WindowInfoModel saved, MonitorInfoModel monitor, IntPtr handle)
+        private static WindowRestoreOperation BuildRestoreOperation(WindowInfoModel saved, MonitorInfoModel monitor, IntPtr handle, List<MonitorInfoModel> currentMonitors)
         {
             Rectangle target = new Rectangle(
                 monitor.X + saved.RelativeX,
@@ -1032,28 +1883,143 @@ namespace WindowLayoutRestorer
                 Math.Max(80, saved.Width),
                 Math.Max(60, saved.Height));
 
-            if (saved.Maximized)
+            NativeMethods.WINDOWPLACEMENT placement = NativeMethods.GetWindowPlacement(handle);
+            bool currentlyMaximized = placement.showCmd == NativeMethods.SW_SHOWMAXIMIZED;
+            bool currentlyMinimized = NativeMethods.IsIconic(handle);
+            Rectangle currentRectangle = NativeMethods.GetExtendedWindowRect(handle);
+            MonitorInfoModel currentMonitor = MonitorService.FindBestMonitor(currentRectangle, currentMonitors);
+            bool onTargetMonitor = currentMonitor != null &&
+                ((HasText(monitor.DeviceId) && SameText(currentMonitor.DeviceId, monitor.DeviceId)) ||
+                 SameText(currentMonitor.DeviceName, monitor.DeviceName));
+
+            // Retried restores used to unmaximize and maximize every matched window again.
+            // Leave a window alone once it has reached the requested monitor and state so
+            // retries for late-starting apps do not cause the whole desktop to flicker.
+            if (saved.Maximized && currentlyMaximized && onTargetMonitor)
             {
-                NativeMethods.ShowWindow(handle, NativeMethods.SW_RESTORE);
-            }
-            else if (NativeMethods.IsIconic(handle))
-            {
-                NativeMethods.ShowWindow(handle, NativeMethods.SW_RESTORE);
+                return null;
             }
 
-            NativeMethods.SetWindowPos(
-                handle,
-                IntPtr.Zero,
-                target.X,
-                target.Y,
-                target.Width,
-                target.Height,
-                NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
-
-            if (saved.Maximized)
+            if (!saved.Maximized && !currentlyMaximized && !currentlyMinimized &&
+                RectanglesClose(currentRectangle, target, 8))
             {
-                NativeMethods.ShowWindow(handle, NativeMethods.SW_MAXIMIZE);
+                return null;
             }
+
+            return new WindowRestoreOperation
+            {
+                Handle = handle,
+                Target = target,
+                WasMaximized = currentlyMaximized,
+                WasMinimized = currentlyMinimized,
+                ShouldMaximize = saved.Maximized
+            };
+        }
+
+        private static void ApplyRestoreOperations(List<WindowRestoreOperation> operations)
+        {
+            if (operations == null || operations.Count == 0)
+            {
+                return;
+            }
+
+            foreach (WindowRestoreOperation operation in operations)
+            {
+                NativeMethods.SetTransitionsDisabled(operation.Handle, true);
+            }
+
+            try
+            {
+                // A maximized window can be moved directly while retaining its state. Only
+                // normalize windows when the saved state actually requires it.
+                foreach (WindowRestoreOperation operation in operations)
+                {
+                    if (!operation.ShouldMaximize && (operation.WasMaximized || operation.WasMinimized))
+                    {
+                        NativeMethods.ShowWindow(operation.Handle, NativeMethods.SW_RESTORE);
+                    }
+                    else if (operation.ShouldMaximize && operation.WasMinimized)
+                    {
+                        NativeMethods.ShowWindow(operation.Handle, NativeMethods.SW_RESTORE);
+                    }
+                }
+
+                uint flags = NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER;
+                IntPtr deferred = NativeMethods.BeginDeferWindowPos(operations.Count);
+                bool useDeferred = deferred != IntPtr.Zero;
+                if (useDeferred)
+                {
+                    foreach (WindowRestoreOperation operation in operations)
+                    {
+                        IntPtr updated = NativeMethods.DeferWindowPos(
+                            deferred,
+                            operation.Handle,
+                            IntPtr.Zero,
+                            operation.Target.X,
+                            operation.Target.Y,
+                            operation.Target.Width,
+                            operation.Target.Height,
+                            flags);
+                        if (updated == IntPtr.Zero)
+                        {
+                            useDeferred = false;
+                            break;
+                        }
+                        deferred = updated;
+                    }
+                }
+
+                if (useDeferred)
+                {
+                    NativeMethods.EndDeferWindowPos(deferred);
+                }
+                else
+                {
+                    foreach (WindowRestoreOperation operation in operations)
+                    {
+                        NativeMethods.SetWindowPos(
+                            operation.Handle,
+                            IntPtr.Zero,
+                            operation.Target.X,
+                            operation.Target.Y,
+                            operation.Target.Width,
+                            operation.Target.Height,
+                            flags);
+                    }
+                }
+
+                foreach (WindowRestoreOperation operation in operations)
+                {
+                    if (operation.ShouldMaximize && !NativeMethods.IsZoomed(operation.Handle))
+                    {
+                        NativeMethods.ShowWindow(operation.Handle, NativeMethods.SW_MAXIMIZE);
+                    }
+                }
+            }
+            finally
+            {
+                foreach (WindowRestoreOperation operation in operations)
+                {
+                    NativeMethods.SetTransitionsDisabled(operation.Handle, false);
+                }
+            }
+        }
+
+        private sealed class WindowRestoreOperation
+        {
+            public IntPtr Handle { get; set; }
+            public Rectangle Target { get; set; }
+            public bool WasMaximized { get; set; }
+            public bool WasMinimized { get; set; }
+            public bool ShouldMaximize { get; set; }
+        }
+
+        private static bool RectanglesClose(Rectangle current, Rectangle target, int tolerance)
+        {
+            return Math.Abs(current.Left - target.Left) <= tolerance &&
+                   Math.Abs(current.Top - target.Top) <= tolerance &&
+                   Math.Abs(current.Width - target.Width) <= tolerance &&
+                   Math.Abs(current.Height - target.Height) <= tolerance;
         }
 
         private static bool SameText(string left, string right)
@@ -1093,6 +2059,37 @@ namespace WindowLayoutRestorer
                 })
                 .ToList();
         }
+
+        public static MonitorInfoModel FindBestMonitor(Rectangle windowRectangle, List<MonitorInfoModel> monitors)
+        {
+            MonitorInfoModel best = null;
+            long bestArea = -1;
+            foreach (MonitorInfoModel monitor in monitors ?? new List<MonitorInfoModel>())
+            {
+                Rectangle bounds = new Rectangle(monitor.X, monitor.Y, monitor.Width, monitor.Height);
+                Rectangle overlap = Rectangle.Intersect(windowRectangle, bounds);
+                long area = overlap.IsEmpty ? 0 : (long)overlap.Width * overlap.Height;
+                if (area > bestArea)
+                {
+                    bestArea = area;
+                    best = monitor;
+                }
+            }
+
+            if (bestArea > 0 || best == null)
+            {
+                return best;
+            }
+
+            double windowCenterX = windowRectangle.Left + (windowRectangle.Width / 2.0);
+            double windowCenterY = windowRectangle.Top + (windowRectangle.Height / 2.0);
+            return monitors.OrderBy(m =>
+            {
+                double dx = windowCenterX - (m.X + (m.Width / 2.0));
+                double dy = windowCenterY - (m.Y + (m.Height / 2.0));
+                return (dx * dx) + (dy * dy);
+            }).FirstOrDefault();
+        }
     }
 
     internal static class WindowService
@@ -1107,15 +2104,20 @@ namespace WindowLayoutRestorer
             List<WindowInfoModel> windows = new List<WindowInfoModel>();
             foreach (NativeMethods.WindowHandleInfo handle in handles)
             {
+                // Preserve the user's minimized state; minimized windows should never be
+                // forced open as a side effect of restoring the desktop.
+                if (NativeMethods.IsIconic(handle.Handle))
+                {
+                    continue;
+                }
+
                 Rectangle rect = NativeMethods.GetExtendedWindowRect(handle.Handle);
                 if (rect.Width < 40 || rect.Height < 40)
                 {
                     continue;
                 }
 
-                IntPtr monitorHandle = NativeMethods.MonitorFromWindow(handle.Handle, NativeMethods.MONITOR_DEFAULTTONEAREST);
-                string deviceName = NativeMethods.GetMonitorDeviceName(monitorHandle);
-                MonitorInfoModel monitor = monitors.FirstOrDefault(m => string.Equals(m.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase));
+                MonitorInfoModel monitor = MonitorService.FindBestMonitor(rect, monitors);
                 if (monitor == null)
                 {
                     monitor = monitors.FirstOrDefault();
@@ -1169,6 +2171,10 @@ namespace WindowLayoutRestorer
 
                 StringBuilder title = new StringBuilder(titleLength + 1);
                 NativeMethods.GetWindowText(hWnd, title, title.Capacity);
+                if (string.Equals(title.ToString(), "Program Manager", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
 
                 uint processId;
                 NativeMethods.GetWindowThreadProcessId(hWnd, out processId);
@@ -1201,8 +2207,17 @@ namespace WindowLayoutRestorer
     public sealed class LayoutFile
     {
         public string SavedAt { get; set; }
+        public string CaptureReason { get; set; }
         public List<MonitorInfoModel> Monitors { get; set; }
         public List<WindowInfoModel> Windows { get; set; }
+    }
+
+    public sealed class LayoutSummary
+    {
+        public bool HasLayout { get; set; }
+        public DateTime SavedAt { get; set; }
+        public int WindowCount { get; set; }
+        public int MonitorCount { get; set; }
     }
 
     public sealed class MonitorInfoModel
@@ -1258,8 +2273,11 @@ namespace WindowLayoutRestorer
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
+        public const uint SWP_NOOWNERZORDER = 0x0200;
+        public const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004;
         public const uint GW_OWNER = 4;
         private const int DWMWA_CLOAKED = 14;
+        private const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
 
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -1288,10 +2306,25 @@ namespace WindowLayoutRestorer
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr BeginDeferWindowPos(int nNumWindows);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr DeferWindowPos(IntPtr hWinPosInfo, IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool EndDeferWindowPos(IntPtr hWinPosInfo);
+
+        [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
@@ -1304,6 +2337,9 @@ namespace WindowLayoutRestorer
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
@@ -1329,6 +2365,19 @@ namespace WindowLayoutRestorer
             placement.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
             GetWindowPlacement(hWnd, ref placement);
             return placement;
+        }
+
+        public static void SetTransitionsDisabled(IntPtr hWnd, bool disabled)
+        {
+            try
+            {
+                int value = disabled ? 1 : 0;
+                DwmSetWindowAttribute(hWnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref value, Marshal.SizeOf(typeof(int)));
+            }
+            catch
+            {
+                // Older or composition-disabled systems can safely ignore this hint.
+            }
         }
 
         public static string GetMonitorDeviceName(IntPtr monitor)
