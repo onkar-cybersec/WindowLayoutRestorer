@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Window Layout Restorer")]
 [assembly: System.Reflection.AssemblyProduct("Window Layout Restorer")]
 [assembly: System.Reflection.AssemblyDescription("Restores desktop window layouts after sleep or monitor reconnects.")]
-[assembly: System.Reflection.AssemblyVersion("2.3.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.3.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.3.1.0")]
 
 namespace WindowLayoutRestorer
 {
@@ -307,7 +307,7 @@ namespace WindowLayoutRestorer
 
     internal static class InstallerService
     {
-        public const string Version = "2.3.0";
+        public const string Version = "2.3.1";
         private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\WindowLayoutRestorer";
         private const string StartupKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "Window Layout Restorer";
@@ -604,6 +604,7 @@ namespace WindowLayoutRestorer
     internal sealed class BackgroundApplicationContext : ApplicationContext
     {
         private const int ResumeRestoreDelayMilliseconds = 200;
+        private const int StartupRestoreDelayMilliseconds = 350;
         private const int DisplaySettleDelayMilliseconds = 250;
         private const int FastRetryMilliseconds = 200;
         private const int SlowRetryMilliseconds = 1000;
@@ -679,6 +680,12 @@ namespace WindowLayoutRestorer
             if (interactiveLaunch)
             {
                 ShowDashboard();
+            }
+            else if (settings.RestoreAfterWake)
+            {
+                // A long hibernate or Windows Fast Startup can recreate the background
+                // process instead of resuming it. Recover the saved layout on startup too.
+                QueueRestore(StartupRestoreDelayMilliseconds);
             }
         }
 
@@ -1622,21 +1629,7 @@ namespace WindowLayoutRestorer
 
             List<MonitorInfoModel> expectedMonitors = GetExpectedMonitors(layout);
             List<MonitorInfoModel> missingMonitors = FindMissingExpectedMonitors(expectedMonitors, currentMonitors);
-
-            if (missingMonitors.Count > 0)
-            {
-                foreach (MonitorInfoModel missing in missingMonitors)
-                {
-                    logger.Info("Waiting for saved monitor before restoring windows: #" + missing.Index + " " + missing.DeviceName + " " + missing.FriendlyName + " " + missing.DeviceId);
-                }
-
-                return new RestoreResult
-                {
-                    TopologyReady = false,
-                    MissingMonitors = missingMonitors.Count,
-                    PendingWindows = layout.Windows.Count
-                };
-            }
+            bool allowIndexFallback = currentMonitors.Count >= expectedMonitors.Count;
 
             int restored = 0;
             int pending = 0;
@@ -1646,7 +1639,9 @@ namespace WindowLayoutRestorer
 
             foreach (WindowInfoModel saved in layout.Windows)
             {
-                MonitorInfoModel targetMonitor = FindTargetMonitor(saved, currentMonitors);
+                // Restore each display independently. A slow USB/DisplayLink monitor no
+                // longer blocks windows whose target displays are already available.
+                MonitorInfoModel targetMonitor = FindTargetMonitor(saved, currentMonitors, allowIndexFallback);
                 if (targetMonitor == null)
                 {
                     logger.Info("Window pending because monitor is missing: " + saved.ProcessName + " - " + saved.WindowTitle + " -> " + saved.MonitorDeviceName);
@@ -1672,7 +1667,13 @@ namespace WindowLayoutRestorer
             }
 
             ApplyRestoreOperations(operations);
-            return new RestoreResult { RestoredWindows = restored, PendingWindows = pending };
+            return new RestoreResult
+            {
+                RestoredWindows = restored,
+                PendingWindows = pending,
+                MissingMonitors = missingMonitors.Count,
+                TopologyReady = missingMonitors.Count == 0
+            };
         }
 
         private LayoutFile GetPreferredLayout()
@@ -1761,10 +1762,11 @@ namespace WindowLayoutRestorer
         {
             List<MonitorInfoModel> missing = new List<MonitorInfoModel>();
             HashSet<int> usedCurrentIndexes = new HashSet<int>();
+            bool allowFallback = currentMonitors.Count >= expectedMonitors.Count;
 
             foreach (MonitorInfoModel expected in expectedMonitors)
             {
-                MonitorInfoModel current = FindTargetMonitor(expected, currentMonitors, usedCurrentIndexes);
+                MonitorInfoModel current = FindTargetMonitor(expected, currentMonitors, usedCurrentIndexes, allowFallback);
                 if (current == null)
                 {
                     missing.Add(expected);
@@ -1778,7 +1780,7 @@ namespace WindowLayoutRestorer
             return missing;
         }
 
-        private static MonitorInfoModel FindTargetMonitor(WindowInfoModel saved, List<MonitorInfoModel> currentMonitors)
+        private static MonitorInfoModel FindTargetMonitor(WindowInfoModel saved, List<MonitorInfoModel> currentMonitors, bool allowFallback)
         {
             return FindTargetMonitor(new MonitorInfoModel
             {
@@ -1786,15 +1788,10 @@ namespace WindowLayoutRestorer
                 DeviceName = saved.MonitorDeviceName,
                 DeviceId = saved.MonitorDeviceId,
                 FriendlyName = saved.MonitorFriendlyName
-            }, currentMonitors, null);
+            }, currentMonitors, null, allowFallback);
         }
 
-        private static MonitorInfoModel FindTargetMonitor(MonitorInfoModel saved, List<MonitorInfoModel> currentMonitors)
-        {
-            return FindTargetMonitor(saved, currentMonitors, null);
-        }
-
-        private static MonitorInfoModel FindTargetMonitor(MonitorInfoModel saved, List<MonitorInfoModel> currentMonitors, HashSet<int> usedCurrentIndexes)
+        private static MonitorInfoModel FindTargetMonitor(MonitorInfoModel saved, List<MonitorInfoModel> currentMonitors, HashSet<int> usedCurrentIndexes, bool allowFallback)
         {
             IEnumerable<MonitorInfoModel> available = currentMonitors;
             if (usedCurrentIndexes != null)
@@ -1808,9 +1805,9 @@ namespace WindowLayoutRestorer
                 return byDeviceId;
             }
 
-            // A saved hardware ID is authoritative. Do not mistake another display with
-            // the same temporary Windows index for a monitor that is still reconnecting.
-            if (HasText(saved.DeviceId))
+            // Device-name and index fallback are safe only after the complete number of
+            // expected displays is online; before then Windows can temporarily renumber them.
+            if (!allowFallback)
             {
                 return null;
             }
@@ -1825,11 +1822,6 @@ namespace WindowLayoutRestorer
             if (byDeviceName != null)
             {
                 return byDeviceName;
-            }
-
-            if (HasText(saved.FriendlyName) || HasText(saved.DeviceName))
-            {
-                return null;
             }
 
             return available.FirstOrDefault(m => saved.Index > 0 && m.Index == saved.Index);

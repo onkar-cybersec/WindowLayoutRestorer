@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.3.1 - 2026-08-08
+
+### Fixed
+
+- Restore no longer waits for the slowest saved display before moving every window.
+- Windows are restored independently as each target monitor reconnects after hibernate.
+- Monitor matching now falls back to the full topology's unique friendly name, display name, and spatial index when a driver regenerates its hardware instance ID.
+- Background startup now queues a recovery restore, covering long hibernate and Windows Fast Startup cases where the utility process is recreated instead of resumed.
+- Already-restored displays remain untouched while retries continue only for windows on monitors that are still unavailable.
+
 ## 2.3.0 - 2026-08-08
 
 ### Changed

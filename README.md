@@ -12,6 +12,7 @@ This is useful for multi-monitor setups where Windows moves apps back to the lap
 - Captures visible top-level desktop window positions automatically while the desktop is stable and again before sleep or hibernate.
 - Starts restoring about 200 ms after wake and polls rapidly during the first three seconds.
 - Waits for saved monitors to reconnect before restoring the layout.
+- Restores each monitor independently, so one slow display cannot block windows belonging to displays that are already online.
 - Handles delayed monitor reconnects, including DisplayLink-style setups.
 - Runs invisibly in the background with no system tray icon or notifications.
 - Stores layout and settings locally in the current user profile.
@@ -76,6 +77,7 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run
 - No tray icon or notification is created.
 - Automatic capture begins shortly after startup and refreshes while the display topology is stable.
 - Automatic restore begins 200 ms after resume, with 200 ms readiness checks during the first three seconds.
+- A background-startup recovery pass covers long hibernate and Windows Fast Startup sessions where the process is recreated.
 - There are no manual capture, delay, retry, tray, notification, or log settings.
 
 ## Recommended Use
