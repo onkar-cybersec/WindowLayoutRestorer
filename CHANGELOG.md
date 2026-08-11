@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.4.1 - 2026-08-12
+
+### Added
+
+- Added a subtle `Built by Onkar` credit and clickable `GitHub: onkar-cybersec` profile link beneath the dashboard branding.
+
 ## 2.4.0 - 2026-08-12
 
 ### Changed
