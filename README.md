@@ -19,6 +19,10 @@ This is useful for multi-monitor setups where Windows moves apps back to the lap
 - Uses the current user's Windows Startup Registry key for auto-start.
 - Creates no activity log files.
 - Batches changed window positions into one coordinated update and temporarily suppresses DWM transitions.
+- Uses per-monitor V2 DPI awareness so mixed-scaling desktops share one precise coordinate space.
+- Compensates for invisible DWM resize borders and corrects any residual placement drift to within two pixels.
+- Scales saved work-area-relative geometry when a display reconnects with a different resolution or DPI.
+- Waits for each monitor's bounds and work area to remain stable before moving its windows.
 - Leaves already-correct and minimized windows untouched, preventing repeated desktop flicker.
 - One-file per-user installer with Windows Installed Apps and Start Menu uninstaller registration.
 - Keeps a guarded last-known-good snapshot while the desktop is stable, so hibernate cannot overwrite it with a collapsed single-screen layout.
@@ -28,9 +32,11 @@ This is useful for multi-monitor setups where Windows moves apps back to the lap
 
 Window Layout Restorer runs invisibly in the background. It refreshes a guarded automatic snapshot while the desktop is stable and captures again when Windows reports sleep or hibernate. After wake, it begins checking displays after 200 ms and restores as soon as the saved topology is stable.
 
-Windows that need movement are committed together. Maximized windows remain maximized when they move, avoiding the visible restore-move-maximize sequence that causes flashing. If hardware takes longer than three seconds to reconnect, the app continues waiting silently and restores once when that hardware becomes available.
+Windows that need movement are committed together. Each display must report stable bounds and work-area geometry before its windows move, avoiding intermediate placements while a dock or display driver is still changing resolution. Maximized windows remain maximized when they move, avoiding the visible restore-move-maximize sequence that causes flashing. If hardware takes longer than three seconds to reconnect, the app continues waiting silently and restores once when that hardware becomes available.
 
-Window matching uses process name and window title. Monitor matching prefers stable monitor identifiers where available, then falls back to display name and saved monitor index.
+Saved positions use work-area-relative coordinates. When a monitor returns with different scaling or resolution, the app proportionally maps the layout to the new work area and keeps the title bar reachable. DWM visible-frame bounds are translated to the outer bounds expected by Windows positioning APIs, followed by a hidden precision correction when an application adjusts its own frame.
+
+Window matching uses process name and window title. When several windows from the same application have exact or overlapping titles, the strongest title match wins and current geometry breaks ties deterministically. Monitor matching prefers stable monitor identifiers where available, then falls back to display name and saved monitor index.
 
 ## What Gets Saved
 
@@ -77,6 +83,7 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run
 - No tray icon or notification is created.
 - Automatic capture begins shortly after startup and refreshes while the display topology is stable.
 - Automatic restore begins 200 ms after resume, with 200 ms readiness checks during the first three seconds.
+- A monitor is restored only after its geometry has remained stable for at least 300 ms.
 - A background-startup recovery pass covers long hibernate and Windows Fast Startup sessions where the process is recreated.
 - There are no manual capture, delay, retry, tray, notification, or log settings.
 
