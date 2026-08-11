@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Window Layout Restorer")]
 [assembly: System.Reflection.AssemblyProduct("Window Layout Restorer")]
 [assembly: System.Reflection.AssemblyDescription("Restores desktop window layouts after sleep or monitor reconnects.")]
-[assembly: System.Reflection.AssemblyVersion("2.3.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.3.1.0")]
+[assembly: System.Reflection.AssemblyVersion("2.4.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.4.0.0")]
 
 namespace WindowLayoutRestorer
 {
@@ -28,6 +28,7 @@ namespace WindowLayoutRestorer
         private static void Main(string[] args)
         {
             LaunchOptions launchOptions = LaunchOptions.Parse(args);
+            NativeMethods.EnableBestDpiAwareness();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -215,7 +216,7 @@ namespace WindowLayoutRestorer
         public void Normalize()
         {
             // These legacy properties remain only so older settings files deserialize.
-            // Restore timing is automatic in v2.3 and the app never creates tray UI.
+            // Restore timing is automatic and the app never creates tray UI.
             StartWithWindows = true;
             RestoreAfterWake = true;
             RestoreDelaySeconds = 0;
@@ -277,7 +278,7 @@ namespace WindowLayoutRestorer
 
         public Logger()
         {
-            // v2.3 is intentionally silent. Remove files created by older versions.
+            // The app is intentionally silent. Remove files created by older versions.
             TryDelete(AppPaths.LogPath);
             TryDelete(Path.Combine(AppPaths.AppDataDirectory, "WindowLayoutRestorer.old.log"));
         }
@@ -307,7 +308,7 @@ namespace WindowLayoutRestorer
 
     internal static class InstallerService
     {
-        public const string Version = "2.3.1";
+        public const string Version = "2.4.0";
         private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\WindowLayoutRestorer";
         private const string StartupKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "Window Layout Restorer";
@@ -1505,10 +1506,13 @@ namespace WindowLayoutRestorer
 
     internal sealed class LayoutService
     {
+        private const int MonitorStableMilliseconds = 300;
         private readonly string layoutPath;
         private readonly string autoLayoutPath;
         private readonly Logger logger;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        private readonly Dictionary<string, MonitorStabilityState> monitorStability =
+            new Dictionary<string, MonitorStabilityState>(StringComparer.OrdinalIgnoreCase);
 
         public LayoutService(Logger logger)
         {
@@ -1576,6 +1580,7 @@ namespace WindowLayoutRestorer
             List<WindowInfoModel> windows = WindowService.GetVisibleApplicationWindows(monitors);
 
             LayoutFile layout = new LayoutFile();
+            layout.LayoutVersion = 2;
             layout.SavedAt = DateTime.Now.ToString("o");
             layout.CaptureReason = "automatic";
             layout.Monitors = monitors;
@@ -1622,6 +1627,7 @@ namespace WindowLayoutRestorer
             logger.Info("Restoring " + layout.CaptureReason + " layout saved at " + layout.SavedAt + ".");
 
             List<MonitorInfoModel> currentMonitors = MonitorService.GetMonitors();
+            HashSet<string> stableMonitorKeys = UpdateMonitorStability(currentMonitors);
             foreach (MonitorInfoModel monitor in currentMonitors)
             {
                 logger.Info("Monitor detected (restore): #" + monitor.Index + " " + monitor.DeviceName + " " + monitor.FriendlyName + " " + monitor.DeviceId + " " + monitor.X + "," + monitor.Y + " " + monitor.Width + "x" + monitor.Height + (monitor.Primary ? " primary" : ""));
@@ -1649,7 +1655,17 @@ namespace WindowLayoutRestorer
                     continue;
                 }
 
-                NativeMethods.WindowHandleInfo current = FindMatchingWindow(saved, currentWindows, usedHandles);
+                if (!stableMonitorKeys.Contains(GetMonitorStabilityKey(targetMonitor)))
+                {
+                    logger.Info("Window pending while monitor geometry settles: " + saved.ProcessName + " - " + saved.WindowTitle);
+                    pending++;
+                    continue;
+                }
+
+                MonitorInfoModel savedMonitor = FindSavedMonitor(saved, layout.Monitors);
+                Rectangle targetFrame = BuildTargetRectangle(saved, savedMonitor, targetMonitor, layout.LayoutVersion);
+
+                NativeMethods.WindowHandleInfo current = FindMatchingWindow(saved, currentWindows, usedHandles, targetFrame, currentMonitors, targetMonitor);
                 if (current.Handle == IntPtr.Zero)
                 {
                     logger.Info("Window pending because it is not currently visible: " + saved.ProcessName + " - " + saved.WindowTitle);
@@ -1658,7 +1674,7 @@ namespace WindowLayoutRestorer
                 }
 
                 usedHandles.Add(current.Handle);
-                WindowRestoreOperation operation = BuildRestoreOperation(saved, targetMonitor, current.Handle, currentMonitors);
+                WindowRestoreOperation operation = BuildRestoreOperation(saved, targetMonitor, current.Handle, currentMonitors, targetFrame);
                 if (operation != null)
                 {
                     operations.Add(operation);
@@ -1699,9 +1715,105 @@ namespace WindowLayoutRestorer
         private void WriteLayout(string path, LayoutFile layout)
         {
             string temporaryPath = path + ".tmp";
-            File.WriteAllText(temporaryPath, serializer.Serialize(layout));
-            File.Copy(temporaryPath, path, true);
-            File.Delete(temporaryPath);
+            try
+            {
+                File.WriteAllText(temporaryPath, serializer.Serialize(layout));
+                if (File.Exists(path))
+                {
+                    File.Replace(temporaryPath, path, null, true);
+                }
+                else
+                {
+                    File.Move(temporaryPath, path);
+                }
+            }
+            finally
+            {
+                if (File.Exists(temporaryPath))
+                {
+                    File.Delete(temporaryPath);
+                }
+            }
+        }
+
+        private HashSet<string> UpdateMonitorStability(List<MonitorInfoModel> monitors)
+        {
+            DateTime now = DateTime.UtcNow;
+            HashSet<string> currentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> stableKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (MonitorInfoModel monitor in monitors ?? new List<MonitorInfoModel>())
+            {
+                string key = GetMonitorStabilityKey(monitor);
+                string geometry = GetMonitorGeometrySignature(monitor);
+                currentKeys.Add(key);
+
+                MonitorStabilityState state;
+                if (!monitorStability.TryGetValue(key, out state) || !SameText(state.Geometry, geometry))
+                {
+                    state = new MonitorStabilityState
+                    {
+                        Geometry = geometry,
+                        StableSinceUtc = now
+                    };
+                    monitorStability[key] = state;
+                }
+
+                if ((now - state.StableSinceUtc).TotalMilliseconds >= MonitorStableMilliseconds)
+                {
+                    stableKeys.Add(key);
+                }
+            }
+
+            foreach (string oldKey in monitorStability.Keys.Where(key => !currentKeys.Contains(key)).ToList())
+            {
+                monitorStability.Remove(oldKey);
+            }
+
+            return stableKeys;
+        }
+
+        private static string GetMonitorStabilityKey(MonitorInfoModel monitor)
+        {
+            if (monitor == null)
+            {
+                return "";
+            }
+
+            if (HasText(monitor.DeviceId))
+            {
+                return "id:" + monitor.DeviceId;
+            }
+
+            if (HasText(monitor.DeviceName))
+            {
+                return "name:" + monitor.DeviceName;
+            }
+
+            return "index:" + monitor.Index;
+        }
+
+        private static string GetMonitorGeometrySignature(MonitorInfoModel monitor)
+        {
+            return string.Join("|", new[]
+            {
+                monitor.X.ToString(), monitor.Y.ToString(), monitor.Width.ToString(), monitor.Height.ToString(),
+                monitor.WorkAreaX.ToString(), monitor.WorkAreaY.ToString(),
+                monitor.WorkAreaWidth.ToString(), monitor.WorkAreaHeight.ToString()
+            });
+        }
+
+        private static MonitorInfoModel FindSavedMonitor(WindowInfoModel window, List<MonitorInfoModel> monitors)
+        {
+            if (window == null || monitors == null)
+            {
+                return null;
+            }
+
+            return monitors.FirstOrDefault(monitor =>
+                (HasText(window.MonitorDeviceId) && SameText(monitor.DeviceId, window.MonitorDeviceId)) ||
+                (HasText(window.MonitorDeviceName) && SameText(monitor.DeviceName, window.MonitorDeviceName)) ||
+                (window.MonitorIndex > 0 && monitor.Index == window.MonitorIndex));
         }
 
         private static int CountUsedMonitors(LayoutFile layout)
@@ -1850,30 +1962,130 @@ namespace WindowLayoutRestorer
                    left.Index == right.Index;
         }
 
-        private static NativeMethods.WindowHandleInfo FindMatchingWindow(WindowInfoModel saved, List<NativeMethods.WindowHandleInfo> currentWindows, HashSet<IntPtr> usedHandles)
+        private static Rectangle BuildTargetRectangle(WindowInfoModel saved, MonitorInfoModel savedMonitor, MonitorInfoModel targetMonitor, int layoutVersion)
         {
-            IEnumerable<NativeMethods.WindowHandleInfo> candidates = currentWindows.Where(w => !usedHandles.Contains(w.Handle) && SameText(w.ProcessName, saved.ProcessName));
+            bool useWorkArea = layoutVersion >= 2 && savedMonitor != null &&
+                savedMonitor.WorkAreaWidth > 0 && savedMonitor.WorkAreaHeight > 0 &&
+                targetMonitor.WorkAreaWidth > 0 && targetMonitor.WorkAreaHeight > 0;
 
-            NativeMethods.WindowHandleInfo exact = candidates.FirstOrDefault(w => SameText(w.Title, saved.WindowTitle));
-            if (exact.Handle != IntPtr.Zero)
-            {
-                return exact;
-            }
+            Rectangle sourceArea = useWorkArea
+                ? new Rectangle(savedMonitor.WorkAreaX, savedMonitor.WorkAreaY, savedMonitor.WorkAreaWidth, savedMonitor.WorkAreaHeight)
+                : new Rectangle(
+                    savedMonitor == null ? targetMonitor.X : savedMonitor.X,
+                    savedMonitor == null ? targetMonitor.Y : savedMonitor.Y,
+                    savedMonitor == null || savedMonitor.Width <= 0 ? targetMonitor.Width : savedMonitor.Width,
+                    savedMonitor == null || savedMonitor.Height <= 0 ? targetMonitor.Height : savedMonitor.Height);
+            Rectangle targetArea = useWorkArea
+                ? new Rectangle(targetMonitor.WorkAreaX, targetMonitor.WorkAreaY, targetMonitor.WorkAreaWidth, targetMonitor.WorkAreaHeight)
+                : new Rectangle(targetMonitor.X, targetMonitor.Y, targetMonitor.Width, targetMonitor.Height);
 
-            return candidates.FirstOrDefault(w =>
-                !string.IsNullOrEmpty(w.Title) &&
-                !string.IsNullOrEmpty(saved.WindowTitle) &&
-                (w.Title.IndexOf(saved.WindowTitle, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                 saved.WindowTitle.IndexOf(w.Title, StringComparison.OrdinalIgnoreCase) >= 0));
+            double scaleX = sourceArea.Width > 0 ? targetArea.Width / (double)sourceArea.Width : 1.0;
+            double scaleY = sourceArea.Height > 0 ? targetArea.Height / (double)sourceArea.Height : 1.0;
+            int relativeX = useWorkArea ? saved.WorkAreaRelativeX : saved.RelativeX;
+            int relativeY = useWorkArea ? saved.WorkAreaRelativeY : saved.RelativeY;
+            Rectangle target = new Rectangle(
+                targetArea.X + Scale(relativeX, scaleX),
+                targetArea.Y + Scale(relativeY, scaleY),
+                Math.Max(80, Scale(saved.Width, scaleX)),
+                Math.Max(60, Scale(saved.Height, scaleY)));
+
+            bool geometryChanged = sourceArea.Width != targetArea.Width || sourceArea.Height != targetArea.Height;
+            return geometryChanged ? KeepTitleBarReachable(target, targetArea) : target;
         }
 
-        private static WindowRestoreOperation BuildRestoreOperation(WindowInfoModel saved, MonitorInfoModel monitor, IntPtr handle, List<MonitorInfoModel> currentMonitors)
+        private static int Scale(int value, double factor)
         {
-            Rectangle target = new Rectangle(
-                monitor.X + saved.RelativeX,
-                monitor.Y + saved.RelativeY,
-                Math.Max(80, saved.Width),
-                Math.Max(60, saved.Height));
+            return (int)Math.Round(value * factor, MidpointRounding.AwayFromZero);
+        }
+
+        private static Rectangle KeepTitleBarReachable(Rectangle rectangle, Rectangle workArea)
+        {
+            if (workArea.Width <= 0 || workArea.Height <= 0)
+            {
+                return rectangle;
+            }
+
+            const int minimumVisibleWidth = 96;
+            const int titleBarHeight = 32;
+            int minX = workArea.Left - Math.Max(0, rectangle.Width - minimumVisibleWidth);
+            int maxX = workArea.Right - Math.Min(minimumVisibleWidth, workArea.Width);
+            int maxY = workArea.Bottom - Math.Min(titleBarHeight, workArea.Height);
+            int x = Math.Max(minX, Math.Min(maxX, rectangle.X));
+            int y = Math.Max(workArea.Top, Math.Min(maxY, rectangle.Y));
+            return new Rectangle(x, y, rectangle.Width, rectangle.Height);
+        }
+
+        private static NativeMethods.WindowHandleInfo FindMatchingWindow(
+            WindowInfoModel saved,
+            List<NativeMethods.WindowHandleInfo> currentWindows,
+            HashSet<IntPtr> usedHandles,
+            Rectangle targetFrame,
+            List<MonitorInfoModel> currentMonitors,
+            MonitorInfoModel targetMonitor)
+        {
+            return currentWindows
+                .Where(window => !usedHandles.Contains(window.Handle) && SameText(window.ProcessName, saved.ProcessName))
+                .Select(window => new
+                {
+                    Window = window,
+                    Frame = NativeMethods.GetExtendedWindowRect(window.Handle)
+                })
+                .Select(window => new
+                {
+                    Window = window.Window,
+                    TitleScore = GetTitleMatchScore(saved.WindowTitle, window.Window.Title),
+                    OnTargetMonitor = IsRectangleOnMonitor(window.Frame, currentMonitors, targetMonitor),
+                    Distance = GetRectangleDistance(window.Frame, targetFrame)
+                })
+                .Where(candidate => candidate.TitleScore > 0)
+                .OrderByDescending(candidate => candidate.TitleScore)
+                .ThenByDescending(candidate => candidate.OnTargetMonitor)
+                .ThenBy(candidate => candidate.Distance)
+                .Select(candidate => candidate.Window)
+                .FirstOrDefault();
+        }
+
+        private static int GetTitleMatchScore(string savedTitle, string currentTitle)
+        {
+            if (!HasText(savedTitle) || !HasText(currentTitle))
+            {
+                return 0;
+            }
+
+            if (SameText(savedTitle, currentTitle))
+            {
+                return 100000;
+            }
+
+            if (savedTitle.IndexOf(currentTitle, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                currentTitle.IndexOf(savedTitle, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int shorterLength = Math.Min(savedTitle.Length, currentTitle.Length);
+                int longerLength = Math.Max(savedTitle.Length, currentTitle.Length);
+                return 50000 + ((shorterLength * 10000) / Math.Max(1, longerLength));
+            }
+
+            return 0;
+        }
+
+        private static bool IsRectangleOnMonitor(Rectangle rectangle, List<MonitorInfoModel> monitors, MonitorInfoModel targetMonitor)
+        {
+            MonitorInfoModel currentMonitor = MonitorService.FindBestMonitor(rectangle, monitors);
+            return currentMonitor != null && targetMonitor != null &&
+                ((HasText(targetMonitor.DeviceId) && SameText(currentMonitor.DeviceId, targetMonitor.DeviceId)) ||
+                 (HasText(targetMonitor.DeviceName) && SameText(currentMonitor.DeviceName, targetMonitor.DeviceName)));
+        }
+
+        private static long GetRectangleDistance(Rectangle current, Rectangle target)
+        {
+            return Math.Abs((long)current.Left - target.Left) +
+                   Math.Abs((long)current.Top - target.Top) +
+                   Math.Abs((long)current.Width - target.Width) +
+                   Math.Abs((long)current.Height - target.Height);
+        }
+
+        private static WindowRestoreOperation BuildRestoreOperation(WindowInfoModel saved, MonitorInfoModel monitor, IntPtr handle, List<MonitorInfoModel> currentMonitors, Rectangle target)
+        {
 
             NativeMethods.WINDOWPLACEMENT placement = NativeMethods.GetWindowPlacement(handle);
             bool currentlyMaximized = placement.showCmd == NativeMethods.SW_SHOWMAXIMIZED;
@@ -1882,7 +2094,7 @@ namespace WindowLayoutRestorer
             MonitorInfoModel currentMonitor = MonitorService.FindBestMonitor(currentRectangle, currentMonitors);
             bool onTargetMonitor = currentMonitor != null &&
                 ((HasText(monitor.DeviceId) && SameText(currentMonitor.DeviceId, monitor.DeviceId)) ||
-                 SameText(currentMonitor.DeviceName, monitor.DeviceName));
+                 (HasText(monitor.DeviceName) && SameText(currentMonitor.DeviceName, monitor.DeviceName)));
 
             // Retried restores used to unmaximize and maximize every matched window again.
             // Leave a window alone once it has reached the requested monitor and state so
@@ -1893,7 +2105,7 @@ namespace WindowLayoutRestorer
             }
 
             if (!saved.Maximized && !currentlyMaximized && !currentlyMinimized &&
-                RectanglesClose(currentRectangle, target, 8))
+                RectanglesClose(currentRectangle, target, 2))
             {
                 return null;
             }
@@ -1936,6 +2148,14 @@ namespace WindowLayoutRestorer
                     }
                 }
 
+                foreach (WindowRestoreOperation operation in operations)
+                {
+                    // Capture the current non-client margins after normalizing state. DWM's
+                    // visible frame excludes invisible resize borders, while SetWindowPos
+                    // expects the full outer window rectangle.
+                    operation.PositioningTarget = NativeMethods.GetPositioningWindowRect(operation.Handle, operation.Target);
+                }
+
                 uint flags = NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER;
                 IntPtr deferred = NativeMethods.BeginDeferWindowPos(operations.Count);
                 bool useDeferred = deferred != IntPtr.Zero;
@@ -1947,10 +2167,10 @@ namespace WindowLayoutRestorer
                             deferred,
                             operation.Handle,
                             IntPtr.Zero,
-                            operation.Target.X,
-                            operation.Target.Y,
-                            operation.Target.Width,
-                            operation.Target.Height,
+                            operation.PositioningTarget.X,
+                            operation.PositioningTarget.Y,
+                            operation.PositioningTarget.Width,
+                            operation.PositioningTarget.Height,
                             flags);
                         if (updated == IntPtr.Zero)
                         {
@@ -1963,19 +2183,39 @@ namespace WindowLayoutRestorer
 
                 if (useDeferred)
                 {
-                    NativeMethods.EndDeferWindowPos(deferred);
+                    useDeferred = NativeMethods.EndDeferWindowPos(deferred);
                 }
-                else
+
+                if (!useDeferred)
                 {
                     foreach (WindowRestoreOperation operation in operations)
                     {
                         NativeMethods.SetWindowPos(
                             operation.Handle,
                             IntPtr.Zero,
-                            operation.Target.X,
-                            operation.Target.Y,
-                            operation.Target.Width,
-                            operation.Target.Height,
+                            operation.PositioningTarget.X,
+                            operation.PositioningTarget.Y,
+                            operation.PositioningTarget.Width,
+                            operation.PositioningTarget.Height,
+                            flags);
+                    }
+                }
+
+                // Some applications adjust their non-client frame during WM_WINDOWPOSCHANGED.
+                // Correct only measurable residual drift while transitions are still hidden.
+                foreach (WindowRestoreOperation operation in operations.Where(item => !item.ShouldMaximize))
+                {
+                    Rectangle actual = NativeMethods.GetExtendedWindowRect(operation.Handle);
+                    if (!RectanglesClose(actual, operation.Target, 2))
+                    {
+                        Rectangle correction = NativeMethods.GetPositioningWindowRect(operation.Handle, operation.Target);
+                        NativeMethods.SetWindowPos(
+                            operation.Handle,
+                            IntPtr.Zero,
+                            correction.X,
+                            correction.Y,
+                            correction.Width,
+                            correction.Height,
                             flags);
                     }
                 }
@@ -1987,6 +2227,8 @@ namespace WindowLayoutRestorer
                         NativeMethods.ShowWindow(operation.Handle, NativeMethods.SW_MAXIMIZE);
                     }
                 }
+
+                NativeMethods.FlushDesktopComposition();
             }
             finally
             {
@@ -2001,9 +2243,16 @@ namespace WindowLayoutRestorer
         {
             public IntPtr Handle { get; set; }
             public Rectangle Target { get; set; }
+            public Rectangle PositioningTarget { get; set; }
             public bool WasMaximized { get; set; }
             public bool WasMinimized { get; set; }
             public bool ShouldMaximize { get; set; }
+        }
+
+        private sealed class MonitorStabilityState
+        {
+            public string Geometry { get; set; }
+            public DateTime StableSinceUtc { get; set; }
         }
 
         private static bool RectanglesClose(Rectangle current, Rectangle target, int tolerance)
@@ -2046,6 +2295,10 @@ namespace WindowLayoutRestorer
                         Y = screen.Bounds.Y,
                         Width = screen.Bounds.Width,
                         Height = screen.Bounds.Height,
+                        WorkAreaX = screen.WorkingArea.X,
+                        WorkAreaY = screen.WorkingArea.Y,
+                        WorkAreaWidth = screen.WorkingArea.Width,
+                        WorkAreaHeight = screen.WorkingArea.Height,
                         Primary = screen.Primary
                     };
                 })
@@ -2132,6 +2385,8 @@ namespace WindowLayoutRestorer
                     Height = rect.Height,
                     RelativeX = monitor == null ? rect.X : rect.X - monitor.X,
                     RelativeY = monitor == null ? rect.Y : rect.Y - monitor.Y,
+                    WorkAreaRelativeX = monitor == null ? rect.X : rect.X - monitor.WorkAreaX,
+                    WorkAreaRelativeY = monitor == null ? rect.Y : rect.Y - monitor.WorkAreaY,
                     Maximized = maximized
                 });
             }
@@ -2198,6 +2453,7 @@ namespace WindowLayoutRestorer
 
     public sealed class LayoutFile
     {
+        public int LayoutVersion { get; set; }
         public string SavedAt { get; set; }
         public string CaptureReason { get; set; }
         public List<MonitorInfoModel> Monitors { get; set; }
@@ -2223,6 +2479,10 @@ namespace WindowLayoutRestorer
         public int Y { get; set; }
         public int Width { get; set; }
         public int Height { get; set; }
+        public int WorkAreaX { get; set; }
+        public int WorkAreaY { get; set; }
+        public int WorkAreaWidth { get; set; }
+        public int WorkAreaHeight { get; set; }
         public bool Primary { get; set; }
     }
 
@@ -2240,6 +2500,8 @@ namespace WindowLayoutRestorer
         public int Height { get; set; }
         public int RelativeX { get; set; }
         public int RelativeY { get; set; }
+        public int WorkAreaRelativeX { get; set; }
+        public int WorkAreaRelativeY { get; set; }
         public bool Maximized { get; set; }
     }
 
@@ -2258,6 +2520,7 @@ namespace WindowLayoutRestorer
 
     internal static class NativeMethods
     {
+        private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
         public const int MONITOR_DEFAULTTONEAREST = 2;
         public const int SW_RESTORE = 9;
         public const int SW_MAXIMIZE = 3;
@@ -2315,6 +2578,15 @@ namespace WindowLayoutRestorer
         [DllImport("user32.dll")]
         public static extern bool IsZoomed(IntPtr hWnd);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("shcore.dll")]
+        private static extern int SetProcessDpiAwareness(ProcessDpiAwareness awareness);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
 
@@ -2333,11 +2605,55 @@ namespace WindowLayoutRestorer
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
 
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
+        public static void EnableBestDpiAwareness()
+        {
+            try
+            {
+                if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+                {
+                    return;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // Windows versions before Creators Update use the older APIs below.
+            }
+            catch (DllNotFoundException)
+            {
+            }
+
+            try
+            {
+                if (SetProcessDpiAwareness(ProcessDpiAwareness.PerMonitorDpiAware) == 0)
+                {
+                    return;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+            }
+            catch (DllNotFoundException)
+            {
+            }
+
+            try
+            {
+                SetProcessDPIAware();
+            }
+            catch
+            {
+                // DPI setup is best effort on legacy Windows versions.
+            }
+        }
 
         public static Rectangle GetExtendedWindowRect(IntPtr hWnd)
         {
@@ -2347,8 +2663,50 @@ namespace WindowLayoutRestorer
                 return rect.ToRectangle();
             }
 
-            GetWindowRect(hWnd, out rect);
-            return rect.ToRectangle();
+            return GetWindowRect(hWnd, out rect) ? rect.ToRectangle() : Rectangle.Empty;
+        }
+
+        public static Rectangle GetPositioningWindowRect(IntPtr hWnd, Rectangle targetExtendedFrame)
+        {
+            RECT outerRect;
+            if (!GetWindowRect(hWnd, out outerRect))
+            {
+                return targetExtendedFrame;
+            }
+
+            Rectangle outer = outerRect.ToRectangle();
+            Rectangle extended = GetExtendedWindowRect(hWnd);
+            if (outer.Width <= 0 || outer.Height <= 0 || extended.Width <= 0 || extended.Height <= 0)
+            {
+                return targetExtendedFrame;
+            }
+
+            int leftInset = ClampFrameInset(extended.Left - outer.Left);
+            int topInset = ClampFrameInset(extended.Top - outer.Top);
+            int rightInset = ClampFrameInset(outer.Right - extended.Right);
+            int bottomInset = ClampFrameInset(outer.Bottom - extended.Bottom);
+            return Rectangle.FromLTRB(
+                targetExtendedFrame.Left - leftInset,
+                targetExtendedFrame.Top - topInset,
+                targetExtendedFrame.Right + rightInset,
+                targetExtendedFrame.Bottom + bottomInset);
+        }
+
+        private static int ClampFrameInset(int value)
+        {
+            return Math.Max(-64, Math.Min(128, value));
+        }
+
+        public static void FlushDesktopComposition()
+        {
+            try
+            {
+                DwmFlush();
+            }
+            catch
+            {
+                // Composition may be unavailable on older or remote sessions.
+            }
         }
 
         public static WINDOWPLACEMENT GetWindowPlacement(IntPtr hWnd)
@@ -2433,6 +2791,13 @@ namespace WindowLayoutRestorer
             public string FriendlyName { get; set; }
             public string DeviceId { get; set; }
             public string DeviceKey { get; set; }
+        }
+
+        private enum ProcessDpiAwareness
+        {
+            DpiUnaware = 0,
+            SystemDpiAware = 1,
+            PerMonitorDpiAware = 2
         }
 
         [StructLayout(LayoutKind.Sequential)]

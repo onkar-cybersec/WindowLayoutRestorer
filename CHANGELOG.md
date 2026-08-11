@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.4.0 - 2026-08-12
+
+### Changed
+
+- Enabled per-monitor V2 DPI awareness before WinForms initializes for consistent coordinates on mixed-scaling desktops.
+- Saved layouts now include monitor work areas and work-area-relative window positions.
+- Window geometry scales proportionally when a monitor reconnects at a different resolution or DPI, while keeping title bars reachable.
+- Restore waits until each target monitor's bounds and work area have remained stable for 300 ms.
+- Same-process window matching now ranks overlapping titles and uses monitor/geometry proximity to resolve ties deterministically.
+- Layout snapshots are replaced atomically to prevent partially updated JSON files.
+
+### Fixed
+
+- Corrected small repeated placement offsets caused by passing DWM visible-frame bounds directly to `SetWindowPos`, which expects outer window bounds.
+- Added a transition-hidden correction pass with a two-pixel tolerance for apps that adjust their non-client frame during movement.
+- Failed deferred positioning batches now fall back reliably to individual window updates.
+
 ## 2.3.1 - 2026-08-08
 
 ### Fixed
