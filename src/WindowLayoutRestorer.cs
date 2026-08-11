@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Window Layout Restorer")]
 [assembly: System.Reflection.AssemblyProduct("Window Layout Restorer")]
 [assembly: System.Reflection.AssemblyDescription("Restores desktop window layouts after sleep or monitor reconnects.")]
-[assembly: System.Reflection.AssemblyVersion("2.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.4.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.4.1.0")]
 
 namespace WindowLayoutRestorer
 {
@@ -308,7 +308,7 @@ namespace WindowLayoutRestorer
 
     internal static class InstallerService
     {
-        public const string Version = "2.4.0";
+        public const string Version = "2.4.1";
         private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\WindowLayoutRestorer";
         private const string StartupKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "Window Layout Restorer";
@@ -1159,9 +1159,12 @@ namespace WindowLayoutRestorer
             brand.Location = new Point(58, 24);
             Label brand2 = MakeLabel("Restorer", 10f, FontStyle.Regular, Color.FromArgb(148, 163, 184));
             brand2.Location = new Point(59, 49);
+            Label credit = MakeLabel("Built by Onkar", 7.25f, FontStyle.Regular, Color.FromArgb(100, 116, 139));
+            credit.Location = new Point(59, 72);
             sidebar.Controls.Add(mark);
             sidebar.Controls.Add(brand);
             sidebar.Controls.Add(brand2);
+            sidebar.Controls.Add(credit);
 
             Button overview = MakeNavButton("  Overview", true);
             overview.Location = new Point(18, 112);
