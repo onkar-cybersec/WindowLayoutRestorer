@@ -1161,10 +1161,34 @@ namespace WindowLayoutRestorer
             brand2.Location = new Point(59, 49);
             Label credit = MakeLabel("Built by Onkar", 7.25f, FontStyle.Regular, Color.FromArgb(100, 116, 139));
             credit.Location = new Point(59, 72);
+            LinkLabel profile = new LinkLabel();
+            profile.Text = "GitHub: onkar-cybersec";
+            profile.Font = new Font("Segoe UI", 7.25f, FontStyle.Regular);
+            profile.LinkColor = Color.FromArgb(96, 165, 250);
+            profile.ActiveLinkColor = Color.FromArgb(147, 197, 253);
+            profile.VisitedLinkColor = profile.LinkColor;
+            profile.AutoSize = true;
+            profile.Location = new Point(59, 88);
+            profile.LinkClicked += delegate
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "https://github.com/onkar-cybersec",
+                        UseShellExecute = true
+                    });
+                }
+                catch
+                {
+                    // Opening the optional profile link must never affect the app.
+                }
+            };
             sidebar.Controls.Add(mark);
             sidebar.Controls.Add(brand);
             sidebar.Controls.Add(brand2);
             sidebar.Controls.Add(credit);
+            sidebar.Controls.Add(profile);
 
             Button overview = MakeNavButton("  Overview", true);
             overview.Location = new Point(18, 112);
